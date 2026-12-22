@@ -40,6 +40,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 统一输出编码为 UTF-8（避免 Windows PowerShell 5.1 在非 UTF-8 控制台下输出中文乱码）
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+} catch { }
 
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path

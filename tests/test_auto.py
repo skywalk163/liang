@@ -309,9 +309,18 @@ def test_install_tasks_ps1_dry_run():
     if exe is None:
         pytest.skip("无可用的 PowerShell 解释器")
     r = subprocess.run([exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-DryRun"],
-                       capture_output=True, text=True, timeout=60, encoding="utf-8", errors="replace")
-    assert r.returncode == 0, r.stdout + r.stderr
-    out = r.stdout
+                       capture_output=True, timeout=60)
+
+    def _dec(b: bytes) -> str:
+        for enc in ("utf-8", "gbk", "cp936"):
+            try:
+                return b.decode(enc)
+            except Exception:  # noqa: BLE001
+                continue
+        return b.decode("utf-8", errors="replace")
+
+    out = _dec(r.stdout)
+    assert r.returncode == 0, out + _dec(r.stderr)
     assert "[dry-run]" in out
     assert "liang-auto-daily" in out and "liang-auto-weekly" in out and "liang-auto-monthly" in out
     assert "17:30" in out and "周六" in out and "auto monthly" in out
