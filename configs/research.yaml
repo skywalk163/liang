@@ -1,0 +1,20 @@
+# 自动研究流水线预算（任务 T-21）
+research:
+  daily_time_limit_min: 120       # 每个研究日 ≤ 120 分钟
+  cpu_threads: 4                  # 最多 4 线程
+  max_new_candidates_per_week: 5  # 每周新候选 ≤ 5
+  max_promotions_per_month: 2     # 每月晋级 ≤ 2
+  max_online: 10                  # 在线策略 ≤ 10
+  preregistration_required: true  # 无预注册（假设/适用状态/失效条件/指标）拒绝回测
+  experiment_log: docs/实验记录.md
+  corr_threshold: 0.7             # 与在线策略相关性 < 0.7
+  min_ic: 0.01                    # 初筛 IC 下限
+  min_icir: 0.15                  # 初筛 ICIR 下限
+  min_excess: 0.0                 # 样本外成本后超额 > 0
+  train_days: 756                 # 训练窗口约 3 年
+  valid_days: 60                  # 验证窗口 60 交易日
+  cost_bps: 12                    # 标准成本（双边佣金+印花税+滑点约 12bp）
+  search:
+    max_expressions: 40
+    operators: ["rank", "zscore", "ma5", "ma20", "delta5", "std20", "neg", "corr_vol_amt"]
+    windows: [5, 10, 20, 60]

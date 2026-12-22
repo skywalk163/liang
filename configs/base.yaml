@@ -1,0 +1,90 @@
+# 「梁」（liang）默认配置 v0.3
+# 全部为虚拟资金模拟；不接券商接口、不自动下真实委托
+universe:
+  core:
+    hs300: true               # 沪深300（按调仓日生效成分）
+    csi500: true              # 中证500（按调仓日生效成分）
+  ext:                        # 补充池：不严格局限核心池
+    enabled: true
+    max_total_weight: 0.20    # 补充池合计仓位 ≤ 20%
+    max_weight: 0.03          # 补充池单票 ≤ 3%
+    min_list_days: 120
+    min_avg_amount_20d: 50000000   # 20日日均成交额 ≥ 5000 万
+    exclude_st: true
+  exclude_paused: true
+  exclude_limit_up_buy: true
+  exclude_limit_down_sell: true
+
+backtest:
+  rebalance_days: 5           # 默认 5 日调仓（swing）
+  top_k: 50
+  buffer_enter: 0.8           # 排名进入 TopK×0.8 才买
+  buffer_exit: 1.5            # 排名跌出 TopK×1.5 才卖
+  top_k_core: 40              # 长期核心仓（core）数量
+  min_hold_days_core: 20      # 长期仓最短持有 20 日
+  short:
+    enabled: true
+    max_total_weight: 0.10    # 1 日短线子策略仓位 ≤ 10%
+    t_plus_1: true            # 严格遵守 T+1：T 买 T+1 卖，禁止当日买卖
+  max_weight: 0.05            # 核心池单票 ≤ 5%
+  fill: next_open             # next_open | next_vwap
+  initial_cash: 80000         # 虚拟资金，非真钱
+  benchmark: "000906"         # 中证800 = 沪深300 + 中证500
+  lot_size: 100               # A 股 1 手 = 100 股
+
+execution:
+  mode: auto_paper            # 回测 + 虚拟模拟盘全自动撮合（无人值守）；真实交易不接
+  real_money: forbidden       # 禁止任何真实资金/真实委托
+  broker_api: none            # 禁止接入任何券商接口
+  allow_manual_fill_compare: true   # liang fill 仅作手工成交对照回填
+
+lifecycle:
+  max_online_strategies: 10
+  paper_observe_days: 20
+  warn_window: 60             # 滚动 60 日超额 < 0 或 IC 连续 2 期 < 0 → warning
+  warn_ic_periods: 2
+  warn_weight_multiplier: 0.5
+  retire_window: 120          # 滚动 120 日仍为负 → retired
+  evergreen_review: quarterly # 常青型按季度/年度检视
+  max_corr_with_online: 0.7
+
+regime:
+  confirm_days: 5             # 滞回确认，连续 5 日满足才切换
+  style_lookback: [20, 60]
+  vol_window: 20
+  vol_lookback: 250
+  breadth_lookback: 20
+
+allocate:
+  evergreen_weight: [0.5, 0.7]  # 常青型 50–70%
+  tactical_weight: [0.3, 0.5]   # 时效型 30–50%
+
+research:
+  daily_time_limit_min: 120
+  cpu_threads: 4
+  max_new_candidates_per_week: 5
+  max_promotions_per_month: 2
+  preregistration_required: true
+  experiment_log: docs/实验记录.md
+
+costs:
+  commission_rate: 0.00025    # 双边
+  commission_min: 5.0
+  stamp_tax_rate: 0.0005      # 卖出
+  transfer_fee_rate: 0.00001
+  slippage_rate: 0.001        # 单边
+
+risk:
+  drawdown_half: 0.10
+  drawdown_stop: 0.15
+  cooldown_days: 5
+  max_turnover: 0.40          # 单次调仓换手 ≤ 40%
+  industry_deviation: 0.05    # 行业偏离 ±5%（可选）
+  stop_trading_drawdown: 0.15
+
+paper:
+  initial_cash: 80000
+  benchmark: "000906"
+  observe_days: 60            # 观察期 ≥ 60 交易日
+  deviation_alert: 0.05       # 对账偏差 > 5% 标红
+  ledger: data/paper/ledger.duckdb
