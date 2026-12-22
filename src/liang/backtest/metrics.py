@@ -139,6 +139,65 @@ def by_pool(holdings: pd.DataFrame) -> dict:
     return out
 
 
+def yearly_returns(equity, benchmark=None, initial_cash: float | None = None) -> pd.DataFrame:
+    """按自然年聚合收益/超额/回撤。首年以 initial_cash（或首日权益）为基数，后续以上年末为基数。"""
+    cols = ["year", "days", "strategy_return", "benchmark_return", "excess", "max_drawdown"]
+    if equity is None or len(equity) == 0:
+        return pd.DataFrame(columns=cols)
+    bench_nav = None
+    if isinstance(equity, pd.DataFrame):
+        df = equity.copy()
+        if "date" in df.columns:
+            df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+            df = df.set_index("date")
+        else:
+            df.index = pd.to_datetime(df.index).normalize()
+        df = df.sort_index()
+        if "equity" not in df.columns:
+            return pd.DataFrame(columns=cols)
+        eq = pd.to_numeric(df["equity"], errors="coerce").dropna()
+        if benchmark is not None:
+            b = pd.Series(benchmark).dropna()
+            b.index = pd.to_datetime(b.index).normalize()
+            bench_nav = b.sort_index()
+        elif "benchmark_nav" in df.columns and pd.to_numeric(df["benchmark_nav"], errors="coerce").notna().any():
+            bench_nav = pd.to_numeric(df["benchmark_nav"], errors="coerce").dropna()
+    else:
+        eq = pd.Series(equity).dropna()
+        eq.index = pd.to_datetime(eq.index).normalize()
+        eq = eq.sort_index()
+        if benchmark is not None:
+            b = pd.Series(benchmark).dropna()
+            b.index = pd.to_datetime(b.index).normalize()
+            bench_nav = b.sort_index()
+    if len(eq) == 0:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    first_year = int(eq.index.year.min())
+    prev_eq = float(initial_cash) if initial_cash is not None else None
+    prev_bench = None
+    for year in sorted(eq.index.year.unique()):
+        grp = eq[eq.index.year == year]
+        if len(grp) == 0:
+            continue
+        base = prev_eq if prev_eq is not None else float(grp.iloc[0])
+        sret = float(grp.iloc[-1]) / base - 1.0 if base else 0.0
+        mdd = max_drawdown(grp) if len(grp) > 1 else 0.0
+        bret = float("nan")
+        if bench_nav is not None and len(bench_nav):
+            bg = bench_nav[bench_nav.index.year == year]
+            if len(bg):
+                bbase = prev_bench if prev_bench is not None else float(bench_nav.iloc[0])
+                if bbase:
+                    bret = float(bg.iloc[-1]) / bbase - 1.0
+                prev_bench = float(bg.iloc[-1])
+        ex = (sret - bret) if np.isfinite(bret) else float("nan")
+        rows.append({"year": int(year), "days": int(len(grp)), "strategy_return": float(sret),
+                     "benchmark_return": float(bret), "excess": float(ex), "max_drawdown": float(mdd)})
+        prev_eq = float(grp.iloc[-1])
+    return pd.DataFrame(rows, columns=cols)
+
+
 def monthly_returns(equity: pd.Series) -> pd.Series:
     eq = pd.Series(equity).dropna()
     if len(eq) < 2:
@@ -221,4 +280,5 @@ def summary_metrics(result, benchmark_name: str = "中证800") -> dict:
         "by_holding_type": by_holding_type(tr),
         "by_pool": by_pool(result.holdings),
         "monthly": monthly_returns(eq_s).to_dict(),
+        "yearly": yearly_returns(eq, initial_cash=result.initial_cash).to_dict("records"),
     }
