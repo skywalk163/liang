@@ -13,28 +13,130 @@
 - **执行**：回测与虚拟模拟盘全自动撮合（允许大量自动化测试）；**真实交易不接 QMT/PTrade/vn.py，不写真实委托，不存账户密钥**；如未来启用真钱，仍为"盘后信号 + 手工下单"。
 - **合规**：不荐股、不代客理财、不公开传播信号、不碰红线。
 
+## 安装
+
+要求 Python ≥ 3.11（本机开发环境 Windows + Python 3.14）。
+
+```powershell
+cd G:\dswork\duan-light-merge\liang
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+- 依赖全部为开源栈：pandas / numpy / pyarrow / duckdb / lightgbm / scikit-learn / PyYAML / plotly / matplotlib / akshare / baostock / requests / pytest。
+- 离线运行（`--offline`）不需要联网：系统会用内置**合成演示数据**（60 只 × 420 交易日，非真实行情）跑通全链路；联网时去掉 `--offline` 通过 akshare/baostock 同步真实行情（首次较慢）。
+- Windows 下 pytest 需要短 TMP/TEMP，统一用 `scripts\verify.py` 运行（脚本内部已设置 `G:\t`/短临时目录与 `PYTHONPATH=src`）。
+- 若不执行 `pip install -e .`，可临时设置 `$env:PYTHONPATH="$PWD\src"` 后用 `python -m liang ...` 调用。
+
+## 快速开始（零环境 → 一条链复现）
+
+```powershell
+cd G:\dswork\duan-light-merge\liang
+$py = ".\.venv\Scripts\python.exe"
+
+# 1) 数据：离线合成演示数据（真实同步去掉 --offline 与 --no-aux）
+& $py -m liang data sync --offline --no-aux
+# 2) 因子（18 个因子，落盘 data/factors）
+& $py -m liang factor run --offline
+# 3) LightGBM walk-forward 训练（--quick 缩短重训频率）
+& $py -m liang train --quick --offline
+# 4) 回测（s1 三因子基线 / lgbm 模型）；生产默认全区间，冒烟可加短区间
+& $py -m liang backtest --strategy s1 --offline --start 2024-06-01 --end 2024-08-12
+& $py -m liang backtest --strategy lgbm --offline --start 2024-06-01 --end 2024-08-12
+# 5) 模拟盘报告（空台账会提示先跑 signal/paper）
+& $py -m liang report --paper --offline
+# 6) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
+& $py -m liang auto daily --offline
+# 7) 周度/月度无人值守闭环（研究挖掘、衰减退役复活、模型重训体检、周报/月报）
+& $py -m liang auto weekly --dry-run --offline
+& $py -m liang auto monthly --dry-run --offline
+```
+
+> 注：`python -m liang` 需在 `src` 可导入时使用（`pip install -e .` 或设置 `PYTHONPATH=src`）；安装后也可直接用 `liang` 命令。
+> 全量测试：`& $py scripts\verify.py`（约数分钟；单文件：`& $py scripts\verify.py tests\test_e2e.py`）。
+
+### 常用命令速查
+
+| 命令 | 作用 |
+|---|---|
+| `liang data sync [--offline] [--no-aux]` | 同步/质检行情与辅助数据到 `data/` |
+| `liang factor run [--offline]` | 计算因子并质检落盘 `data/factors/` |
+| `liang train [--quick] [--offline]` | LightGBM walk-forward 训练与预测 `outputs/pred/` |
+| `liang backtest --strategy s1\|lgbm [--start --end] [--offline]` | 成本后回测，输出 `outputs/reports/backtest_*.html` |
+| `liang report --paper\|--weekly\|--monthly [--offline]` | 生成模拟盘/周度/月度报告 |
+| `liang auto daily\|weekly\|monthly [--dry-run] [--offline]` | 无人值守自动闭环（推荐入口） |
+| `liang research run --weekly\|--monthly [--dry-run] [--offline]` | 自动研究流水线（候选生成/预注册/初筛/回测/评审/晋级） |
+| `liang strategies list\|show` | 查看策略注册表与生命周期状态 |
+| 全局参数 `--home <dir>` / `--config <yaml>` | 重定向项目根与配置（零环境验收用 `--home`） |
+
+## 定时任务（Windows 任务计划程序）
+
+`scripts\install_tasks.ps1` 会注册三个计划任务（默认按本机 `liang\.venv\Scripts\python.exe` 与仓库根）：
+
+| 任务名 | 计划 | 命令 |
+|---|---|---|
+| `\liang\liang-auto-daily` | 工作日 17:30 | `python -m liang.cli auto daily` |
+| `\liang\liang-auto-weekly` | 周六 09:00 | `python -m liang.cli auto weekly` |
+| `\liang\liang-auto-monthly` | 每月第一个周六 10:00 | `python -m liang.cli auto monthly` |
+
+```powershell
+# 先预览（不落盘）
+powershell -ExecutionPolicy Bypass -File scripts\install_tasks.ps1 -DryRun
+# 安装
+powershell -ExecutionPolicy Bypass -File scripts\install_tasks.ps1
+# 需要离线参数时加 -Offline；卸载加 -Remove
+powershell -ExecutionPolicy Bypass -File scripts\install_tasks.ps1 -Remove
+```
+
+## 目录说明
+
+```
+liang/
+├── 策划书.md              # 思路 + 系统设计 + 策略路线 + 里程碑 + 总验收 KPI
+├── 任务书.md              # T-01 ~ T-22 任务与验收标准
+├── README.md
+├── configs/
+│   ├── base.yaml          # 资金/调仓/成本/风控/生命周期/执行守卫（real_money: forbidden, broker_api: none）
+│   └── research.yaml      # 自动研究预算（周候选数、月晋级数、阈值、实验记录路径）
+├── data/                  # 运行产物（不入库）：行情、因子、pred、regime、paper/ledger.duckdb、strategies/registry.duckdb、research/research.duckdb
+├── docs/
+│   ├── 梁文锋投资思想.md   # 方法论来源整理
+│   ├── 实验记录.md         # 预注册账本 + 自动追加的 EXP 流水
+│   ├── 决策日志.md         # 规则层 ADR
+│   └── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距）
+├── research/
+│   └── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级
+├── src/liang/
+│   ├── cli.py / config.py / auto.py / alerts.py / reports.py
+│   ├── data/              # 行情源、同步、质检、辅助数据、基本面
+│   ├── factors/           # 因子库/表达式/评价/标签
+│   ├── model/             # LightGBM walk-forward 训练与评价
+│   ├── backtest/          # 回测引擎、成本、指标、规则、报告、对账
+│   ├── portfolio/         # 组合构建、容量、压力测试、风险、子策略叠加
+│   ├── strategies/        # S1 基线、常青策略、生命周期状态机、策略注册表
+│   ├── regime/            # 市场状态检测与 策略×状态矩阵
+│   └── paper/             # 盘后信号、虚拟撮合、虚拟台账、归因/对账
+├── scripts/
+│   ├── verify.py          # 统一测试入口（短 TMP/TEMP + PYTHONPATH）
+│   └── install_tasks.ps1  # Windows 计划任务安装/预览/卸载
+├── tests/                 # 24 个测试文件（单元 + 无未来函数 + 端到端 test_e2e.py）
+└── outputs/               # 运行产物（不入库）：reports/、signals/、factors/、alerts/、pred/
+```
+
+## 状态
+
+- [x] 策划书 v0.3（已按"活的系统"意见更新）
+- [x] 任务书 v0.3（新增 T-18 ~ T-22）
+- [x] M0 → M8 实现完成（T-01 ~ T-22 全部合入；含 T-1211 DuckDB WAL 跨进程兼容修复）
+- [x] T-17 总验收报告已生成：[docs/总验收报告.md](docs/总验收报告.md)
+
 ## 文档
 
 | 文件 | 内容 |
 |---|---|
 | [策划书.md](策划书.md) | 思路篇（梁文锋初级阶段拆解、11 条原则、现实校准）+ 系统设计（含 3.6 两类方法 / 3.7 市场状态 / 3.8 自动研究闭环 / 3.9 执行三环境）+ 策略路线 S1–S6 + 虚拟资金阶梯 + 风险合规 + 里程碑 M0–M8 |
 | [任务书.md](任务书.md) | 22 个可独立派发/验收的任务（T-01 ~ T-22），含交付物、验收标准、默认参数与指标定义 |
-
-## 状态
-
-- [x] 策划书 v0.3（已按"活的系统"意见更新）
-- [x] 任务书 v0.3（新增 T-18 ~ T-22）
-- [ ] 待确认后开始实现（M0 → M8）
-
-## 目录规划
-
-```
-liang/
-├── 策划书.md / 任务书.md / README.md
-├── configs/        # base.yaml / research.yaml
-├── data/           # 行情、因子、regime、虚拟模拟台账（不入库）
-├── docs/           # 梁文锋投资思想.md / 实验记录.md / 决策日志.md
-├── src/liang/      # data factors labels models backtest portfolio strategies regime research live report cli
-├── tests/
-└── outputs/        # 报告、盘后信号、预测、告警（不入库）
-```
+| [docs/总验收报告.md](docs/总验收报告.md) | 样本外指标、分年度、成本敏感性、压力测试、容量、持有期、常青/时效分账、策略×状态矩阵、生命周期事件、与策划书 §7 KPI 对照及差距 |
+| [docs/实验记录.md](docs/实验记录.md) | 预注册账本（自动研究流水线写入） |
+| [docs/梁文锋投资思想.md](docs/梁文锋投资思想.md) | 方法论来源与 11 条原则 |
+| [docs/决策日志.md](docs/决策日志.md) | 规则层 ADR（如虚拟资金、常青/时效两本账） |
