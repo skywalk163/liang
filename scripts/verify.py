@@ -23,7 +23,7 @@ def main() -> int:
     env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
     env["LIANG_HOME"] = str(ROOT)
     cmd = [sys.executable, "-m", "pytest", "-q", "-o", "cache_dir=G:/dswork/duan-light-merge/lt/pytest_cache",
-           "--basetemp", str(SHORT_TMP / "pt"), *sys.argv[1:]]
+           "--basetemp", str(SHORT_TMP / f"pt_{os.getpid()}"), *sys.argv[1:]]
     return subprocess.call(cmd, cwd=str(ROOT), env=env)
 
 
