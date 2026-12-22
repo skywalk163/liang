@@ -20,7 +20,7 @@ from .config import load_config, repo_root
 # 子命令 -> 实现（"module:function" 或 "path/to/file.py:function"）
 HANDLERS = {
     "data.sync": "liang.data.sync:cmd_data_sync",
-    "data.aux": "liang.data.aux:cmd_data_aux",
+    "data.aux": "liang.data.auxdata:cmd_data_aux",
     "factor.run": "liang.factors.library:cmd_factor_run",
     "train": "liang.model.lgbm:cmd_train",
     "backtest": "liang.backtest.engine:cmd_backtest",

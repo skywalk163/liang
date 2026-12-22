@@ -1,0 +1,354 @@
+"""辅助数据：指数日线、指数成分（按日生效）、行业、每日状态（停牌/ST/涨跌停/上市日）、股票池标记。
+
+注：模块原名 aux.py，因 Windows 保留设备名（AUX）无法创建文件，改名 auxdata.py；CLI 映射 data.aux -> 本模块。
+
+表（data/ref/{name}.parquet，经 store.write_aux / read_aux / duck 视图访问）：
+  index_daily        date, code, open, high, low, close, volume, amount   （000300/000905/000906/000852/000985）
+  index_constituents index_code, code, date     —— 某快照日生效的成分（as-of：取 date ≤ 目标日的最近快照）
+  industry           code, industry
+  daily_status       date, code, is_paused, is_st, is_limit_up, is_limit_down, list_date, days_listed
+  pool_flags         date, code, is_core, is_ext, is_st, is_paused, days_listed, avg_amount_20d
+
+离线/网络不可用时：由本地日线推导代理数据（明确标注 source=synthetic），不阻塞回测与模拟盘。
+"""
+from __future__ import annotations
+
+import hashlib
+
+import numpy as np
+import pandas as pd
+
+from . import sources, store
+from .store import normalize_code
+
+INDEX_LIST = ["000300", "000905", "000906", "000852", "000985"]
+SW_LIKE = ["银行", "非银金融", "食品饮料", "医药生物", "电子", "计算机", "电力设备", "机械设备",
+           "化工", "汽车", "家用电器", "建筑装饰", "交通运输", "公用事业", "有色金属", "通信"]
+
+
+# ---------------------------- 指数日线 ----------------------------
+
+def _synthetic_index_from_daily(daily: pd.DataFrame) -> pd.DataFrame:
+    """用本地日线等权合成指数（离线代理）：000906=全样本，000300=前60%，000905/000852=后40%，000985=全样本。"""
+    if daily is None or len(daily) == 0:
+        return pd.DataFrame(columns=["date", "code", "open", "high", "low", "close", "volume", "amount"])
+    codes = sorted(daily["code"].unique())
+    n = len(codes)
+    k = max(1, int(round(n * 0.6)))
+    buckets = {"000300": codes[:k], "000905": codes[k:], "000906": codes, "000852": codes[k:], "000985": codes}
+    rows = []
+    for idx_code, members in buckets.items():
+        if not members:
+            continue
+        sub = daily[daily["code"].isin(members)].sort_values(["code", "date"])
+        sub = sub.assign(ret=sub["close"] / sub["pre_close"] - 1.0)
+        g = sub.groupby("date")["ret"].mean().sort_index().fillna(0.0)
+        close = 1000.0 * (1.0 + g).cumprod()
+        df = pd.DataFrame({
+            "date": g.index, "code": idx_code,
+            "open": close.shift(1).fillna(1000.0).to_numpy(), "high": close.to_numpy() * 1.002,
+            "low": close.to_numpy() * 0.998, "close": close.to_numpy(),
+            "volume": sub.groupby("date")["volume"].sum().reindex(g.index).fillna(0.0).to_numpy(),
+            "amount": sub.groupby("date")["amount"].sum().reindex(g.index).fillna(0.0).to_numpy(),
+        })
+        rows.append(df)
+    return pd.concat(rows, ignore_index=True)
+
+
+def sync_index_daily(cfg: dict, start: str | None = None, end: str | None = None,
+                     offline: bool = False, force: bool = False) -> pd.DataFrame:
+    """同步指数日线到 data/ref/index_daily.parquet；线上失败自动用日线等权代理。"""
+    have = store.read_aux(cfg, "index_daily")
+    if have is not None and not force and not end:
+        return have
+    d0, d1 = store.date_range(cfg)
+    start = start or d0
+    end = end or d1
+    frames = []
+    source = "akshare"
+    if not offline:
+        for code in INDEX_LIST:
+            try:
+                df = sources.fetch_index_daily(code, start, end)
+                if df is not None and len(df):
+                    frames.append(df)
+            except Exception:  # noqa: BLE001 单指数失败不阻塞
+                continue
+    if not frames:
+        daily = store.read_daily(cfg)
+        frames = [_synthetic_index_from_daily(daily)]
+        source = "synthetic"
+    out = pd.concat(frames, ignore_index=True)
+    out["date"] = pd.to_datetime(out["date"]).dt.normalize()
+    out["code"] = out["code"].astype(str).str.zfill(6)
+    out = out.drop_duplicates(["date", "code"]).sort_values(["code", "date"]).reset_index(drop=True)
+    store.write_aux(cfg, "index_daily", out)
+    store.write_aux(cfg, "index_daily_meta", pd.DataFrame([{"source": source, "updated": pd.Timestamp.now().isoformat()}]))
+    return out
+
+
+def get_index_daily(cfg: dict, code: str = "000906") -> pd.DataFrame:
+    df = store.read_aux(cfg, "index_daily")
+    if df is None or len(df) == 0:
+        df = sync_index_daily(cfg, offline=True, force=True)
+    sub = df[df["code"].astype(str).str.zfill(6) == str(code).zfill(6)].sort_values("date").reset_index(drop=True)
+    if len(sub) == 0:  # 回退：取任一可用指数
+        sub = df[df["code"] == df["code"].iloc[0]].sort_values("date").reset_index(drop=True)
+    return sub
+
+
+# ---------------------------- 成分股 ----------------------------
+
+def fetch_constituents_ak(index_code: str) -> pd.DataFrame:
+    """AKShare 抓指数成分（多接口尝试），返回 code 列（6 位）。"""
+    import akshare as ak
+
+    code_cols = ["成分券代码", "品种代码", "股票代码", "证券代码", "code", "symbol", "证券代码(交易所)"]
+    for name in ("index_stock_cons_csindex", "index_stock_cons", "index_stock_cons_sina"):
+        fn = getattr(ak, name, None)
+        if fn is None:
+            continue
+        try:
+            df = fn(symbol=index_code)
+            if df is None or len(df) == 0:
+                continue
+            for c in code_cols:
+                if c in df.columns:
+                    return pd.DataFrame({"code": df[c].astype(str).map(normalize_code)}).drop_duplicates()
+            first = df.columns[0]
+            return pd.DataFrame({"code": df[first].astype(str).map(normalize_code)}).drop_duplicates()
+        except Exception:  # noqa: BLE001
+            continue
+    raise RuntimeError(f"fetch_constituents_ak({index_code}) 全部接口失败")
+
+
+def sync_constituents(cfg: dict, offline: bool = False, force: bool = False) -> pd.DataFrame:
+    """指数成分快照（as-of 语义：snapshot date = 本地日线最新日）。"""
+    have = store.read_aux(cfg, "index_constituents")
+    if have is not None and not force and len(have):
+        return have
+    d1 = store.latest_date(cfg) or str(pd.Timestamp.today().date())
+    daily = store.read_daily(cfg, end=d1)
+    codes = sorted(daily["code"].unique()) if len(daily) else []
+    frames = []
+    source = "akshare"
+    if not offline:
+        for idx in ("000300", "000905"):
+            try:
+                c = fetch_constituents_ak(idx)
+                c["index_code"] = idx
+                frames.append(c)
+            except Exception:  # noqa: BLE001
+                continue
+    if not frames:
+        source = "synthetic"
+        k = max(1, int(round(len(codes) * 0.6)))
+        frames.append(pd.DataFrame({"index_code": "000300", "code": codes[:k]}))
+        frames.append(pd.DataFrame({"index_code": "000905", "code": codes[k:]}))
+    out = pd.concat(frames, ignore_index=True)
+    out["code"] = out["code"].map(normalize_code)
+    out["index_code"] = out["index_code"].astype(str).str.zfill(6)
+    out["date"] = pd.Timestamp(d1)
+    out = out[["index_code", "code", "date"]].drop_duplicates().reset_index(drop=True)
+    store.write_aux(cfg, "index_constituents", out)
+    store.write_aux(cfg, "index_constituents_meta", pd.DataFrame([{"source": source, "updated": pd.Timestamp.now().isoformat()}]))
+    return out
+
+
+def constituents_asof(cfg: dict, date: str, index_code: str | None = None) -> list[str]:
+    """按“调仓日生效成分”：取 date ≤ 目标日的最近一期快照。"""
+    df = store.read_aux(cfg, "index_constituents")
+    if df is None or len(df) == 0:
+        df = sync_constituents(cfg, offline=True, force=True)
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    target = pd.Timestamp(date).normalize()
+    avail = df[df["date"] <= target]
+    if len(avail) == 0:
+        avail = df
+    snap = avail["date"].max()
+    cur = avail[avail["date"] == snap]
+    if index_code:
+        cur = cur[cur["index_code"].astype(str).str.zfill(6) == str(index_code).zfill(6)]
+    return sorted(cur["code"].map(normalize_code).unique().tolist())
+
+
+# ---------------------------- 行业 ----------------------------
+
+def sync_industry(cfg: dict, offline: bool = False, force: bool = False) -> pd.DataFrame:
+    have = store.read_aux(cfg, "industry")
+    if have is not None and not force and len(have):
+        return have
+    codes = store.list_codes(cfg)
+    frames = []
+    source = "akshare"
+    if not offline:
+        try:
+            import akshare as ak
+
+            names = getattr(ak, "stock_board_industry_name_em", None)
+            cons = getattr(ak, "stock_board_industry_cons_em", None)
+            if names is not None and cons is not None:
+                boards = names()
+                name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
+                for bname in list(boards[name_col].astype(str))[:20]:  # 前 20 个行业，避免全量抓取过慢
+                    try:
+                        c = cons(symbol=bname)
+                        col = next((x for x in ("代码", "股票代码", "code") if x in c.columns), None)
+                        if col:
+                            frames.append(pd.DataFrame({"code": c[col].astype(str).map(normalize_code), "industry": bname}))
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception:  # noqa: BLE001
+            frames = []
+    if not frames:
+        source = "synthetic"
+        frames = [pd.DataFrame({"code": codes, "industry": [SW_LIKE[int(hashlib.md5(c.encode()).hexdigest(), 16) % len(SW_LIKE)] for c in codes]})]
+    out = pd.concat(frames, ignore_index=True).drop_duplicates("code").sort_values("code").reset_index(drop=True)
+    store.write_aux(cfg, "industry", out)
+    store.write_aux(cfg, "industry_meta", pd.DataFrame([{"source": source, "updated": pd.Timestamp.now().isoformat()}]))
+    return out
+
+
+def get_industry(cfg: dict) -> pd.DataFrame:
+    df = store.read_aux(cfg, "industry")
+    if df is None or len(df) == 0:
+        df = sync_industry(cfg, offline=True, force=True)
+    return df
+
+
+# ---------------------------- 每日状态 ----------------------------
+
+def _limit_pct(code: str, is_st: bool) -> float:
+    c = str(code)
+    if c.startswith(("30", "68")):
+        return 0.20
+    if c.startswith(("4", "8")):
+        return 0.30
+    return 0.05 if is_st else 0.10
+
+
+def compute_daily_status(cfg: dict, date: str, daily: pd.DataFrame | None = None,
+                         all_codes: list[str] | None = None) -> pd.DataFrame:
+    """某交易日的全代码状态：停牌（当日无成交）、ST、涨停/跌停（按板块涨跌幅限制）、上市天数。"""
+    cols = ["date", "code", "is_paused", "is_st", "is_limit_up", "is_limit_down", "list_date", "days_listed"]
+    if daily is None:
+        daily = store.read_daily(cfg, end=date)
+    if len(daily) == 0:
+        return pd.DataFrame(columns=cols)
+    daily = daily.copy()
+    daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
+    all_codes = all_codes or sorted(daily["code"].unique())
+    first_day = daily.groupby("code")["date"].min()
+    target = pd.Timestamp(date).normalize()
+    cur = daily[daily["date"] == target].copy()
+    traded = set(cur["code"])
+    rows = []
+    if len(cur):
+        pct = (cur["close"] / cur["pre_close"].replace(0, np.nan) - 1.0).to_numpy()
+        lim = np.array([_limit_pct(c, bool(s)) for c, s in zip(cur["code"], cur["is_st"])])
+        cur["is_limit_up"] = (pct >= lim - 0.005) & (cur["close"] > cur["pre_close"]).to_numpy()
+        cur["is_limit_down"] = (pct <= -lim + 0.005) & (cur["close"] < cur["pre_close"]).to_numpy()
+        cur["list_date"] = cur["code"].map(first_day)
+        cur["days_listed"] = (cur["date"] - cur["list_date"]).dt.days
+        cur["is_paused"] = False
+        rows.append(cur[cols])
+    missing = [c for c in all_codes if c not in traded]
+    if missing:
+        miss = pd.DataFrame({
+            "date": target, "code": missing, "is_paused": True, "is_st": False,
+            "is_limit_up": False, "is_limit_down": False,
+            "list_date": [first_day.get(c, pd.NaT) for c in missing],
+        })
+        miss["days_listed"] = (miss["date"] - pd.to_datetime(miss["list_date"])).dt.days
+        rows.append(miss[cols])
+    out = pd.concat(rows, ignore_index=True)
+    out["code"] = out["code"].map(normalize_code)
+    out["days_listed"] = out["days_listed"].fillna(0).astype(int)
+    out["is_paused"] = out["is_paused"].astype(bool)
+    out["is_st"] = out["is_st"].fillna(False).astype(bool)
+    out["is_limit_up"] = out["is_limit_up"].astype(bool)
+    out["is_limit_down"] = out["is_limit_down"].astype(bool)
+    return out.sort_values("code").reset_index(drop=True)
+
+
+def sync_daily_status(cfg: dict, date: str | None = None) -> pd.DataFrame:
+    date = date or store.latest_date(cfg)
+    df = compute_daily_status(cfg, date)
+    store.write_aux(cfg, "daily_status", df)
+    return df
+
+
+def get_daily_status(cfg: dict, date: str) -> pd.DataFrame:
+    return compute_daily_status(cfg, date)
+
+
+# ---------------------------- 股票池标记 ----------------------------
+
+def compute_pool_flags(cfg: dict, date: str, daily: pd.DataFrame | None = None) -> pd.DataFrame:
+    """核心池 = 调仓日生效的沪深300+中证500 成分；补充池 = 非核心、非ST、上市≥120日、20日日均成交额≥阈值。"""
+    uni = cfg.get("universe", {})
+    ext_cfg = uni.get("ext", {})
+    if daily is None:
+        daily = store.read_daily(cfg, end=date)
+    if len(daily) == 0:
+        return pd.DataFrame(columns=["date", "code", "is_core", "is_ext", "is_st", "is_paused", "days_listed", "avg_amount_20d"])
+    daily = daily.copy()
+    daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
+    target = pd.Timestamp(date).normalize()
+    dates = [d for d in sorted(daily["date"].unique()) if d <= target]
+    recent = daily[daily["date"].isin(dates[-20:])]
+    avg_amount = recent.groupby("code")["amount"].mean()
+    status = compute_daily_status(cfg, str(target.date()), daily=daily, all_codes=sorted(daily["code"].unique()))
+    core = set(constituents_asof(cfg, str(target.date())))
+    out = status[["date", "code", "is_paused", "is_st", "days_listed"]].copy()
+    out["is_core"] = out["code"].isin(core)
+    out["avg_amount_20d"] = out["code"].map(avg_amount).fillna(0.0)
+    ext_ok = (~out["is_core"]) & (~out["is_st"]) & (~out["is_paused"]) & (
+        out["days_listed"] >= int(ext_cfg.get("min_list_days", 120))) & (
+        out["avg_amount_20d"] >= float(ext_cfg.get("min_avg_amount_20d", 50_000_000)))
+    out["is_ext"] = bool(ext_cfg.get("enabled", True)) & ext_ok
+    out["date"] = target
+    return out[["date", "code", "is_core", "is_ext", "is_st", "is_paused", "days_listed", "avg_amount_20d"]].sort_values("code").reset_index(drop=True)
+
+
+def get_pool_flags(cfg: dict, date: str) -> pd.DataFrame:
+    return compute_pool_flags(cfg, date)
+
+
+def get_universe(cfg: dict, date: str, include_ext: bool = True) -> pd.DataFrame:
+    """可交易股票池（某日）：剔除停牌、ST；返回 code, is_core, is_ext, ..."""
+    pf = get_pool_flags(cfg, date)
+    out = pf[~pf["is_paused"] & ~pf["is_st"]]
+    out = out[out["is_core"] | (out["is_ext"] if include_ext else False)]
+    return out.reset_index(drop=True)
+
+
+# ---------------------------- 一键构建 ----------------------------
+
+def ensure_aux(cfg: dict, offline: bool = False, force: bool = False, date: str | None = None) -> dict[str, int]:
+    """确保所有辅助表就绪（缺则建，force=True 重建）。返回各表行数。"""
+    if not store.has_daily(cfg):
+        raise RuntimeError("本地没有日线数据，请先运行 liang data sync 或离线合成数据")
+    res: dict[str, int] = {}
+    res["index_daily"] = len(sync_index_daily(cfg, offline=offline, force=force))
+    res["index_constituents"] = len(sync_constituents(cfg, offline=offline, force=force))
+    res["industry"] = len(sync_industry(cfg, offline=offline, force=force))
+    latest = date or store.latest_date(cfg)
+    res["daily_status"] = len(sync_daily_status(cfg, latest))
+    pf = compute_pool_flags(cfg, latest)
+    store.write_aux(cfg, "pool_flags", pf)
+    res["pool_flags"] = len(pf)
+    res["_latest"] = latest
+    return res
+
+
+def cmd_data_aux(args) -> int:
+    cfg = args.cfg
+    try:
+        res = ensure_aux(cfg, offline=getattr(args, "offline", False), force=True, date=getattr(args, "date", None))
+    except Exception as e:  # noqa: BLE001
+        print(f"[liang] data aux 失败：{e}")
+        return 1
+    print(f"[liang] aux 已更新（最新日 {res.get('_latest')}）：" + ", ".join(f"{k}={v}" for k, v in res.items() if not k.startswith("_")))
+    return 0
