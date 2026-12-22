@@ -1,0 +1,721 @@
+"""无人值守自动闭环（T-22）：daily / weekly / monthly。
+
+- daily  ：同步数据 → 算因子 → 更新市场状态 → 策略体检 → 按在线策略与状态矩阵合成目标持仓
+           → 输出盘后信号 → 虚拟账户按 T+1 开盘自动撮合 → 台账/净值 → 日报（含异常与 MISSED 标记）
+- weekly ：衰减/退役/复活处理 → 候选回测排队（T-21 research.run_weekly）→ 周报
+- monthly：触发 T-21 月度挖掘与评审 → 模型滚动重训校验 → 月报
+
+约束：纯虚拟资金；不接券商接口、不写真实委托、不存密钥。所有写盘都落在 cfg["_root"] 下的
+data/ 与 outputs/；dry-run 不产生任何写盘副作用。
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from . import alerts as AL
+from .config import outputs_dir, repo_root
+from .paper import broker_sim as BS
+from .paper import reconcile as RC
+from .paper import signals as SIG
+from .paper.ledger import Ledger
+from .regime import detector as RD
+from .regime import matrix as RM
+from .strategies import baselines as B
+from .strategies import lifecycle as LC
+from .strategies.registry import StrategyRegistry
+
+
+_REG_CACHE: dict = {}
+
+
+def _get_registry(cfg: dict) -> StrategyRegistry:
+    """进程内按注册表路径复用同一 StrategyRegistry 连接（规避 DuckDB 2.0.1 Windows 同进程反复
+    close/reopen 时 WAL checkpoint 迭代号不一致；保持一条锚定连接，其他短连接开关不影响读取）。"""
+    from .config import repo_root as _rr
+    key = str((Path(cfg.get("_root", ".")) / "data" / "strategies" / "registry.duckdb").resolve())
+    reg = _REG_CACHE.get(key)
+    if reg is None or getattr(reg, "con", None) is None:
+        reg = StrategyRegistry(cfg)
+        try:  # 锚定连接：防止后续短连接关闭把底层库实例释放
+            import duckdb as _dd
+            _REG_CACHE[key + "::anchor"] = _dd.connect(str(reg_path(cfg)))
+        except Exception:
+            pass
+        _REG_CACHE[key] = reg
+    return reg
+
+
+def reg_path(cfg: dict) -> Path:
+    return Path(cfg.get("_root", ".")) / "data" / "strategies" / "registry.duckdb"
+
+
+STAGES_DAILY = ["sync", "factors", "regime", "lifecycle", "target_weights", "signal", "paper", "report"]
+STAGES_WEEKLY = ["decay", "revive", "research_queue", "weekly_report"]
+STAGES_MONTHLY = ["research_monthly", "model_retrain_check", "monthly_report"]
+
+
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+def _load_pipeline():
+    """动态加载仓库根的 research/pipeline.py（T-21 流水线）。"""
+    p = repo_root() / "research" / "pipeline.py"
+    if not p.exists():
+        raise FileNotFoundError(f"找不到研究流水线：{p}")
+    spec = importlib.util.spec_from_file_location("liang_dyn_pipeline_auto", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _norm_daily(cfg: dict, daily: pd.DataFrame | None, offline: bool) -> pd.DataFrame:
+    if daily is not None:
+        d = daily.copy()
+    else:
+        d = SIG.ensure_daily(cfg, offline=offline)
+    d["date"] = pd.to_datetime(d["date"]).dt.normalize()
+    d["code"] = d["code"].astype(str).str.zfill(6)
+    return d
+
+
+def _resolve_date(daily: pd.DataFrame, date=None) -> pd.Timestamp:
+    dates = sorted(pd.DatetimeIndex(pd.to_datetime(daily["date"]).unique()).normalize())
+    if date is None:
+        return pd.Timestamp(dates[-1])
+    return pd.Timestamp(date).normalize()
+
+
+def _parse_applicable(s) -> str:
+    s = str(s or "all").strip().lower()
+    return s if s else "all"
+
+
+def _applicable_set(reg_row: dict) -> set[str] | str:
+    """注册表的 applicable_regime 字段 → 集合或 "all"。"""
+    raw = reg_row.get("applicable_regime")
+    if raw is None or (isinstance(raw, float) and np.isnan(raw)):
+        return "all"
+    vals = [v.strip().lower() for v in str(raw).replace("|", ",").replace(";", ",").split(",") if v.strip()]
+    if not vals or "all" in vals or "*" in vals:
+        return "all"
+    return set(vals)
+
+
+def _ledger_excess_by_strategy(cfg: dict, ledger: Ledger, daily: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """由虚拟台账净值与基准构造日度超额收益（DataFrame index=date, columns=[strategy_id]）。
+
+    台账为系统级净值（不按策略拆分），因此把在线/预警策略统一映射到同一账户超额序列（按策略 id 复制列），
+    仅用于 regimes 矩阵/体检的保守代理；返回 (excess_df, info)。
+    """
+    acc = ledger.equity_series()
+    if acc is None or len(acc) == 0:
+        return pd.Series(dtype=float), {"n_days": 0}
+    a = acc.copy()
+    a["date"] = pd.to_datetime(a["date"]).dt.normalize()
+    a = a.sort_values("date").drop_duplicates("date", keep="last").set_index("date")
+    eq_col = "equity" if "equity" in a.columns else a.columns[-1]
+    eq = pd.Series(a[eq_col], dtype=float)
+    bench = B.get_benchmark(cfg, daily)
+    b = pd.Series(bench, dtype=float)
+    b.index = pd.DatetimeIndex(pd.to_datetime(b.index)).normalize()
+    b = b.sort_index().reindex(eq.index).ffill()
+    ex = eq.pct_change() - b.pct_change()
+    ex = ex.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    ex.name = "excess"
+    return ex, {"n_days": int(len(ex)), "mean_daily": float(ex.mean()) if len(ex) else 0.0}
+
+
+def _compose_weights(cfg: dict, reg: StrategyRegistry, excess: pd.Series, daily: pd.DataFrame,
+                     regime_df: pd.DataFrame, date: pd.Timestamp) -> tuple[dict, dict, pd.DataFrame]:
+    """按在线策略与状态矩阵合成目标权重。返回 (weights, info, matrix)。"""
+    online = reg.list(status="online")
+    ids = list(online["strategy_id"]) if len(online) else []
+    if not ids:
+        # 尚无在线策略：回退为默认 S1 引擎满权（虚拟模拟盘始终可运行）
+        return {"s1": 1.0}, {"fallback": True, "online": [], "current_regime": None, "warn": "注册表无 online 策略，回退默认 s1"}, pd.DataFrame()
+    base: dict[str, float] = {}
+    applicable: dict[str, object] = {}
+    for _, r in online.iterrows():
+        sid = str(r["strategy_id"])
+        w = None
+        if "weight" in r.index:
+            try:
+                w = float(r["weight"])
+            except Exception:  # noqa: BLE001
+                w = None
+        if w is None or not np.isfinite(w) or w <= 0:
+            w = 1.0
+        base[sid] = w
+        applicable[sid] = _applicable_set(r.to_dict())
+    tot = sum(base.values())
+    base = {k: v / tot for k, v in base.items()} if tot > 0 else base
+    current_label = str(regime_df["label"].iloc[-1]) if len(regime_df) and "label" in regime_df.columns else "unknown"
+    if isinstance(excess, pd.Series) and len(excess) > 0 and len(regime_df) > 0:
+        ex_df = pd.DataFrame({sid: excess for sid in ids})
+        matrix = RM.strategy_regime_matrix(ex_df, regime_df)
+    else:
+        matrix = pd.DataFrame()
+    lc_p = LC.lifecycle_params(cfg)
+    mismatch = lc_p.get("regime_mismatch_mult", 0.5) if isinstance(lc_p, dict) else 0.5
+    weights = RM.dynamic_weights(base, current_label, matrix, applicable=applicable, mismatch_mult=float(mismatch))
+    return weights, {"fallback": False, "online": ids, "current_regime": current_label,
+                     "base_weights": base, "applicable": {k: (v if isinstance(v, str) else sorted(v)) for k, v in applicable.items()}}, matrix
+
+
+# ---------------------------------------------------------------------------
+# daily
+# ---------------------------------------------------------------------------
+def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFrame, date: pd.Timestamp) -> Path:
+    ds = date.strftime("%Y-%m-%d")
+    rdir = RC.report_dir(cfg)
+    rdir.mkdir(parents=True, exist_ok=True)
+    p = rdir / f"daily_{ds}.md"
+    L: list[str] = [f"# 每日自动运行日报 {ds}", ""]
+    stages = res.get("stages", {})
+    L.append("## 运行阶段")
+    L.append("")
+    for st in STAGES_DAILY:
+        s = stages.get(st, {})
+        ok = s.get("ok", True)
+        L.append(f"- {st}：{'完成' if ok else '异常'} — {s.get('note', '')}")
+    L.append("")
+    L.append("## 市场状态")
+    L.append("")
+    rg = res.get("regime") or {}
+    L.append(f"- 当前状态：{rg.get('label', '—')}；trend={rg.get('trend', '—')}，vol_state={rg.get('vol_state', '—')}，"
+             f"style={rg.get('style', '—')}，breadth={rg.get('breadth', '—')}")
+    if rg.get("events"):
+        L.append(f"- 当日状态切换事件：{len(rg['events'])} 条")
+        for e in rg["events"][:10]:
+            L.append(f"  - {e.get('component')}: {e.get('from')} → {e.get('to')}")
+    L.append("")
+    tw = res.get("target_weights") or {}
+    L.append("## 目标权重（在线策略 × 状态矩阵）")
+    L.append("")
+    if tw:
+        for sid, w in tw.items():
+            L.append(f"- {sid}: {float(w):.2%}")
+    else:
+        L.append("- _无_")
+    if res.get("weights_info", {}).get("fallback"):
+        L.append(f"- 注：{res['weights_info'].get('warn')}")
+    L.append("")
+    L.append("## 策略体检")
+    L.append("")
+    lc = res.get("lifecycle")
+    if isinstance(lc, pd.DataFrame) and len(lc):
+        L.append("| 策略 | from | to | action | reason |")
+        L.append("| --- | --- | --- | --- | --- |")
+        for _, r in lc.iterrows():
+            L.append(f"| {r['strategy_id']} | {r['from']} | {r['to']} | {r['action']} | {r['reason']} |")
+    else:
+        L.append("- _无在线/预警策略需体检_")
+    L.append("")
+    sg = res.get("signal") or {}
+    L.append("## 盘后信号")
+    L.append("")
+    L.append(f"- {ds} 生成信号 {sg.get('n', 0)} 条（买 {sg.get('buys', 0)} / 卖 {sg.get('sells', 0)} / 持有 {sg.get('holds', 0)}），"
+             f"csv={sg.get('csv', '—')}")
+    L.append("")
+    pp = res.get("paper") or {}
+    L.append("## 虚拟撮合与台账")
+    L.append("")
+    if pp.get("skipped"):
+        L.append(f"- 已撮合过（幂等跳过），净值 {pp.get('equity', float('nan')):.2f}")
+    elif pp.get("error"):
+        L.append(f"- **MISSED**：{pp.get('error')}（已记入缺跑台账）")
+    else:
+        L.append(f"- 虚拟撮合完成：成交 {pp.get('trades', 0)} 笔（买 {pp.get('buys', 0)} / 卖 {pp.get('sells', 0)}），"
+                 f"持仓 {pp.get('n_positions', 0)} 只，现金 {pp.get('cash', float('nan')):.2f}，净值 {pp.get('equity', float('nan')):.2f}")
+    acc = ledger.equity_series()
+    if acc is not None and len(acc):
+        tail = acc.tail(5)
+        L.append("")
+        L.append("| 日期 | 净值 | 现金 | 持仓市值 |")
+        L.append("| --- | --- | --- | --- |")
+        for _, r in tail.iterrows():
+            L.append(f"| {pd.Timestamp(r['date']).strftime('%Y-%m-%d')} | {float(r.get('equity', float('nan'))):.2f} | "
+                     f"{float(r.get('cash', float('nan'))):.2f} | {float(r.get('market_value', float('nan'))):.2f} |")
+    L.append("")
+    L.append("## 异常与 MISSED 标记")
+    L.append("")
+    markers = res.get("markers") or []
+    if markers:
+        for m in markers:
+            L.append(f"- **{m}**")
+    else:
+        L.append("- 无异常，无 MISSED")
+    L.append("")
+    L.append("## 告警")
+    L.append("")
+    L.append(AL.format_alerts(res.get("alerts") or []))
+    L.append("")
+    p.write_text("\n".join(L), encoding="utf-8")
+    return p
+
+
+def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False,
+              daily: pd.DataFrame | None = None, write_report: bool = True) -> dict:
+    """每日盘后无人值守闭环。返回结果 dict（含各阶段状态、信号、撮合、报表路径、告警）。"""
+    out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "regime": {}, "target_weights": {},
+                 "weights_info": {}, "signal": {}, "paper": {}, "lifecycle": pd.DataFrame(), "report_path": None,
+                 "alerts": [], "markers": [], "ok": True}
+    if dry_run:
+        out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_DAILY}
+        out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        return out
+    d = _norm_daily(cfg, daily, offline)
+    ts = _resolve_date(d, date)
+    ds = ts.strftime("%Y-%m-%d")
+    out["date"] = ds
+    trunc = d[d["date"] <= ts].copy()
+    if trunc.empty:
+        out["ok"] = False
+        out["stages"]["sync"] = {"ok": False, "note": f"{ds} 无数据"}
+        out["markers"].append("DATA_EMPTY")
+        return out
+    new_alerts: list[dict] = []
+
+    def _alert(level: str, category: str, msg: str) -> None:
+        rec = AL.add_alert(cfg, level, category, msg, date=ds)
+        new_alerts.append(rec)
+
+    # 1) 同步数据（调用方未注入 daily 时由 ensure_daily 负责拉取/合成；此处只记录状态）
+    out["stages"]["sync"] = {"ok": True, "note": f"数据 {len(trunc)} 行 / {trunc['code'].nunique()} 只股票 / {trunc['date'].nunique()} 个交易日"}
+    if len(d) and trunc["date"].max() < pd.Timestamp(d["date"].max()):
+        out["stages"]["sync"]["note"] += f"（注意：目标日 {ds} 早于本地最新数据日）"
+
+    # 2) 算因子（S1 三因子复合打分，因果截断 ≤ ts）
+    score_fn = SIG.default_score_fn(cfg, trunc)
+    scores = pd.Series(score_fn(ts), dtype=float).dropna()
+    scores.index = scores.index.astype(str).str.zfill(6)
+    fdir = outputs_dir(cfg, "factors")
+    fdir.mkdir(parents=True, exist_ok=True)
+    fp = fdir / f"{ds}.csv"
+    pd.DataFrame({"code": scores.index, "score": scores.values}).to_csv(fp, index=False, encoding="utf-8-sig")
+    out["stages"]["factors"] = {"ok": True, "note": f"因子打分 {len(scores)} 只 → {fp}", "path": str(fp)}
+
+    # 3) 更新市场状态
+    try:
+        rg = RD.detect_regime(trunc, cfg=cfg)
+        RD.save_regime(cfg, rg)
+        last = rg.iloc[-1].to_dict() if len(rg) else {}
+        ev = list(rg.attrs.get("events", []) or [])
+        ev_today = [e for e in ev if str(e.get("date"))[:10] == ds]
+        out["regime"] = {"label": last.get("label"), "trend": last.get("trend"), "vol_state": last.get("vol_state"),
+                         "style": last.get("style"), "breadth": last.get("breadth"), "events": ev_today}
+        out["stages"]["regime"] = {"ok": True, "note": f"当前状态 {last.get('label')}；当日切换 {len(ev_today)} 条"}
+        for e in ev_today:
+            _alert("info", "regime", f"市场状态切换 {e.get('component')}: {e.get('from')} → {e.get('to')}")
+    except Exception as e:  # noqa: BLE001
+        rg = RD.load_regime(cfg)
+        out["regime"] = {"label": str(rg["label"].iloc[-1]) if len(rg) and "label" in rg.columns else None, "events": []}
+        out["stages"]["regime"] = {"ok": False, "note": f"状态检测失败：{e}"}
+        out["markers"].append("REGIME_FAILED")
+        _alert("error", "regime", f"市场状态检测失败：{e}")
+
+    # 4) 策略体检 evaluate_all
+    reg = _get_registry(cfg)
+    L = Ledger(cfg)
+    excess, ex_info = _ledger_excess_by_strategy(cfg, L, trunc)
+    try:
+        series_by: dict = {}
+        for sid in LC.online_ids(reg) + list(reg.list(status="warning")["strategy_id"]):
+            series_by[sid] = {"excess": excess if len(excess) else None, "equity": None}
+        ev_df = LC.evaluate_all(reg, ds, series_by_strategy=series_by, cfg=cfg, actor="auto")
+        out["lifecycle"] = ev_df
+        changed = ev_df[~ev_df["action"].isin(["none", "skip", "skip_evergreen"])] if len(ev_df) else ev_df
+        out["stages"]["lifecycle"] = {"ok": True, "note": f"体检 {len(ev_df)} 个策略，状态变更 {len(changed)} 个"}
+        for _, r in changed.iterrows():
+            _alert("warn", "lifecycle", f"{r['strategy_id']}: {r['from']} → {r['to']}（{r['reason']}）")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["lifecycle"] = {"ok": False, "note": f"体检失败：{e}"}
+        out["markers"].append("LIFECYCLE_FAILED")
+        _alert("error", "lifecycle", f"策略体检失败：{e}")
+
+    # 5) 合成目标权重：在线策略 × 状态矩阵
+    try:
+        weights, winfo, _matrix = _compose_weights(cfg, reg, excess, trunc, rg, ts)
+        out["target_weights"] = weights
+        out["weights_info"] = winfo
+        out["stages"]["target_weights"] = {"ok": True,
+                                           "note": "回退默认 s1" if winfo.get("fallback") else f"在线策略 {len(winfo.get('online', []))} 个，状态 {winfo.get('current_regime')}"}
+    except Exception as e:  # noqa: BLE001
+        out["target_weights"] = {"s1": 1.0}
+        out["weights_info"] = {"fallback": True, "warn": f"权重合成失败回退 s1：{e}"}
+        out["stages"]["target_weights"] = {"ok": False, "note": f"权重合成失败，回退 s1：{e}"}
+        out["markers"].append("WEIGHTS_FAILED")
+        _alert("error", "weights", f"目标权重合成失败：{e}")
+
+    # 6) 输出盘后信号（面向次日 T+1 开盘）
+    try:
+        prev_acc = L.latest_account(before=ds)
+        holdings = L.get_positions(prev_acc["date"]) if prev_acc is not None else None
+        sid_tag = "auto:" + "+".join(f"{k}={float(v):.2f}" for k, v in sorted(out["target_weights"].items()) if float(v) > 0) \
+            if out["target_weights"] else "auto"
+        sig = SIG.generate_signal(cfg, trunc, ts, scores=scores, holdings=holdings, strategy_id=sid_tag[:120])
+        paths = SIG.write_signal(sig, cfg, ts)
+        out["signal"] = {"n": int(len(sig)), "buys": int((sig["action"] == "买").sum()) if len(sig) else 0,
+                         "sells": int((sig["action"] == "卖").sum()) if len(sig) else 0,
+                         "holds": int((sig["action"] == "持有").sum()) if len(sig) else 0,
+                         "csv": paths.get("csv"), "md": paths.get("md")}
+        out["stages"]["signal"] = {"ok": True, "note": f"{len(sig)} 条（买 {out['signal']['buys']} / 卖 {out['signal']['sells']}）"}
+        if len(sig) == 0:
+            out["markers"].append("SIGNAL_EMPTY")
+            _alert("warn", "signal", f"{ds} 盘后信号为空")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["signal"] = {"ok": False, "note": f"信号生成失败：{e}"}
+        out["markers"].append("SIGNAL_FAILED")
+        out["ok"] = False
+        _alert("error", "signal", f"盘后信号生成失败：{e}")
+
+    # 7) 虚拟账户按 T+1 开盘自动撮合（当日开盘价，用上一交易日盘后信号）
+    try:
+        res = BS.run_paper(cfg, d, date=ts, ledger=L)
+        out["paper"] = res
+        if res.get("error"):
+            out["stages"]["paper"] = {"ok": False, "note": f"MISSED：{res.get('error')}"}
+            out["markers"].append(f"MISSED:{ds}")
+            _alert("error", "paper", f"{ds} 虚拟撮合失败，已记 MISSED：{res.get('error')}")
+        elif res.get("skipped"):
+            out["stages"]["paper"] = {"ok": True, "note": "已撮合过（幂等跳过）"}
+        else:
+            out["stages"]["paper"] = {"ok": True,
+                                      "note": f"成交 {res.get('trades', 0)} 笔，持仓 {res.get('n_positions', 0)} 只，净值 {res.get('equity', float('nan')):.2f}"}
+            if int(res.get("trades", 0) or 0) == 0:
+                out["markers"].append("NO_TRADE")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["paper"] = {"ok": False, "note": f"撮合异常：{e}"}
+        out["markers"].append("PAPER_FAILED")
+        out["ok"] = False
+        _alert("error", "paper", f"{ds} 虚拟撮合异常：{e}")
+
+    # 漏跑检测：最近交易日若有未撮合且非当日 → 标 MISSED
+    try:
+        acc = L.equity_series()
+        done = set(pd.DatetimeIndex(pd.to_datetime(acc["date"])).strftime("%Y-%m-%d")) if acc is not None and len(acc) else set()
+        recent = [pd.Timestamp(x).strftime("%Y-%m-%d") for x in sorted(trunc["date"].unique())[-10:]]
+        missing = [x for x in recent if x not in done and x != ds]
+        if missing:
+            out["markers"].append("MISSED_DAYS:" + ",".join(missing[-3:]))
+            _alert("warn", "missed", f"近 10 个交易日存在未撮合日：{', '.join(missing)}")
+    except Exception:  # noqa: BLE001
+        pass
+    for m in L.missed() if hasattr(L, "missed") else []:
+        try:
+            if str(m.get("date", m))[:10] == ds:
+                out["markers"].append(f"MISSED_RECORD:{ds}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 8) 日报
+    out["alerts"] = new_alerts
+    if write_report:
+        try:
+            rp = _write_daily_report(cfg, out, L, trunc, ts)
+            out["report_path"] = str(rp)
+            out["stages"]["report"] = {"ok": True, "note": str(rp)}
+        except Exception as e:  # noqa: BLE001
+            out["stages"]["report"] = {"ok": False, "note": f"日报写入失败：{e}"}
+            out["ok"] = False
+    else:
+        out["stages"]["report"] = {"ok": True, "note": "skipped"}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# weekly
+# ---------------------------------------------------------------------------
+def _revive_retired(cfg: dict, reg: StrategyRegistry, regime_label: str | None, ds: str) -> list[dict]:
+    """复活处理：retired 且退役原因与回撤/状态失配相关、当前状态重新适用且冷却期（默认 20 自然日）已过的策略 → candidate。"""
+    rows = reg.list(status="retired")
+    out: list[dict] = []
+    if len(rows) == 0:
+        return out
+    cooldown_days = int((cfg.get("lifecycle", {}) or {}).get("revive_cooldown_days", 20))
+    for _, r in rows.iterrows():
+        sid = str(r["strategy_id"])
+        reason = str(r.get("retire_reason") or "")
+        if not any(k in reason for k in ("回撤", "状态", "失配", "regime")):
+            continue
+        app = _applicable_set(r.to_dict())
+        if regime_label and isinstance(app, set) and regime_label.lower() not in app:
+            continue
+        try:
+            ev = reg.events(sid)
+            last_ts = str(ev["ts"].iloc[-1]) if len(ev) else None
+            if last_ts:
+                age = abs((pd.Timestamp(ds) - pd.Timestamp(last_ts).normalize()).days)
+                if age < cooldown_days:
+                    out.append({"strategy_id": sid, "revived": False,
+                                "reason": f"冷却期未满（{age}/{cooldown_days} 天）"})
+                    continue
+            LC.revive(reg, sid, reason=f"市场状态 {regime_label} 回归适用且冷却期已过，复检复活（{ds}）", actor="auto", cfg=cfg)
+            out.append({"strategy_id": sid, "revived": True, "reason": f"retired → candidate（原退役原因：{reason}）"})
+        except Exception as e:  # noqa: BLE001
+            out.append({"strategy_id": sid, "revived": False, "reason": f"复活失败：{e}"})
+    return out
+
+
+def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False,
+               daily: pd.DataFrame | None = None, n_candidates: int | None = None, seed: int | None = None,
+               write_report: bool = True) -> dict:
+    """每周：衰减/退役/复活处理 → 候选回测排队（T-21）→ 周报。"""
+    out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "decay": pd.DataFrame(), "revive": [],
+                 "research": {}, "report_path": None, "alerts": [], "ok": True}
+    if dry_run:
+        out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_WEEKLY}
+        out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        return out
+    d = _norm_daily(cfg, daily, offline)
+    ts = _resolve_date(d, date)
+    ds = ts.strftime("%Y-%m-%d")
+    out["date"] = ds
+    trunc = d[d["date"] <= ts].copy()
+    new_alerts: list[dict] = []
+
+    def _alert(level: str, category: str, msg: str) -> None:
+        rec = AL.add_alert(cfg, level, category, msg, date=ds)
+        new_alerts.append(rec)
+
+    reg = _get_registry(cfg)
+    L = Ledger(cfg)
+    excess, _ = _ledger_excess_by_strategy(cfg, L, trunc)
+    rg = RD.load_regime(cfg)
+    if len(rg) and "date" in rg.columns:
+        rg = rg[pd.to_datetime(rg["date"]) <= ts]
+    regime_label = str(rg["label"].iloc[-1]) if len(rg) and "label" in rg.columns else None
+
+    # 1) 衰减/退役处理
+    try:
+        sids = LC.online_ids(reg) + list(reg.list(status="warning")["strategy_id"])
+        series_by = {sid: {"excess": excess if len(excess) else None, "equity": None} for sid in sids}
+        ev_df = LC.evaluate_all(reg, ds, series_by_strategy=series_by, cfg=cfg, actor="auto")
+        out["decay"] = ev_df
+        changed = ev_df[~ev_df["action"].isin(["none", "skip", "skip_evergreen"])] if len(ev_df) else ev_df
+        out["stages"]["decay"] = {"ok": True, "note": f"体检 {len(ev_df)} 个策略，状态变更 {len(changed)} 个"}
+        for _, r in changed.iterrows():
+            _alert("warn", "lifecycle", f"{r['strategy_id']}: {r['from']} → {r['to']}（{r['reason']}）")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["decay"] = {"ok": False, "note": f"衰减体检失败：{e}"}
+        _alert("error", "lifecycle", f"每周衰减体检失败：{e}")
+
+    # 2) 复活处理
+    try:
+        rv = _revive_retired(cfg, reg, regime_label, ds)
+        out["revive"] = rv
+        n_rev = sum(1 for x in rv if x.get("revived"))
+        out["stages"]["revive"] = {"ok": True, "note": f"候选检查 {len(rv)} 个，复活 {n_rev} 个"}
+        for x in rv:
+            if x.get("revived"):
+                _alert("warn", "lifecycle", f"{x['strategy_id']} 复活：{x['reason']}")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["revive"] = {"ok": False, "note": f"复活处理失败：{e}"}
+        _alert("error", "lifecycle", f"复活处理失败：{e}")
+
+    # 3) 候选回测排队（T-21 自动研究流水线 · 周度挖掘）
+    try:
+        P = _load_pipeline()
+        r = P.run_weekly(cfg, daily=d, offline=offline, n_candidates=n_candidates, seed=seed)
+        out["research"] = {"week": r.get("week"), "quota_left": r.get("quota_left"), "n_candidates": r.get("n_candidates"),
+                           "stopped_reason": r.get("stopped_reason"), "log_path": r.get("log_path"),
+                           "results": r.get("results").to_dict("records") if isinstance(r.get("results"), pd.DataFrame) and len(r.get("results")) else []}
+        out["stages"]["research_queue"] = {"ok": True,
+                                           "note": f"候选 {r.get('n_candidates', 0)} 个"
+                                                   + (f"；停止：{r.get('stopped_reason')}" if r.get("stopped_reason") else "")}
+        if r.get("stopped_reason"):
+            _alert("info", "research", f"研究队列停止：{r.get('stopped_reason')}")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["research_queue"] = {"ok": False, "note": f"研究流水线失败：{e}"}
+        _alert("error", "research", f"每周候选回测排队失败：{e}")
+
+    # 4) 周报
+    try:
+        rdir = RC.report_dir(cfg)
+        rdir.mkdir(parents=True, exist_ok=True)
+        rp = rdir / f"weekly_{ds}.md"
+        wr = RC.build_weekly_report(cfg, ledger=L, daily=d, week_end=ds, out_path=rp, offline=offline)
+        out["report_path"] = wr.get("path") or str(rp)
+        out["stages"]["weekly_report"] = {"ok": True, "note": out["report_path"]}
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["weekly_report"] = {"ok": False, "note": f"周报失败：{e}"}
+        _alert("error", "report", f"周报生成失败：{e}")
+
+    out["alerts"] = new_alerts
+    out["ok"] = all(s.get("ok", True) for s in out["stages"].values())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# monthly
+# ---------------------------------------------------------------------------
+def model_retrain_check(cfg: dict, daily: pd.DataFrame, date=None, horizon: int = 5, step: int = 60) -> dict:
+    """模型滚动重训校验：在最近数据上做一次 walk-forward 重训（严格滚动，无未来函数），
+    输出 OOS 预测的 RankIC 均值、正 IC 比例，并给出是否需要重训的建议。失败时安全降级（不中断月度流程）。"""
+    out: dict = {"checked": False, "ok": False, "reason": "", "mean_ic": None, "ic_positive_ratio": None,
+                 "n_pred_rows": 0, "action": "skip"}
+    try:
+        from .model import lgbm as LG
+        res = LG.walk_forward_train(daily, horizon=horizon, step=step, return_info=True)
+        pred, info = res if isinstance(res, tuple) else (res, {})
+        pred = pd.DataFrame(pred)
+        out["n_pred_rows"] = int(len(pred))
+        if len(pred) == 0:
+            out["reason"] = "预测为空（数据长度不足）"
+            return out
+        pred = pred.copy()
+        pred["date"] = pd.to_datetime(pred["date"]).dt.normalize()
+        pred["code"] = pred["code"].astype(str).str.zfill(6)
+        d = daily.copy()
+        d["date"] = pd.to_datetime(d["date"]).dt.normalize()
+        d["code"] = d["code"].astype(str).str.zfill(6)
+        cw = d.pivot_table(index="date", columns="code", values="close", aggfunc="last").sort_index()
+        fwd = cw.shift(-horizon) / cw - 1.0
+        ics = []
+        for dt, g in pred.groupby("date"):
+            if dt not in fwd.index:
+                continue
+            y = fwd.loc[dt].dropna()
+            s = g.set_index("code")["score"]
+            common = s.index.intersection(y.index)
+            if len(common) >= 8:
+                c = float(s.loc[common].corr(y.loc[common], method="spearman"))
+                if np.isfinite(c):
+                    ics.append(c)
+        if not ics:
+            out["reason"] = "有效 IC 样本不足"
+            return out
+        ics_s = pd.Series(ics)
+        out.update({"checked": True, "ok": True, "mean_ic": float(ics_s.mean()),
+                    "ic_positive_ratio": float((ics_s > 0).mean()), "n_ic_periods": int(len(ics_s))})
+        out["action"] = "retrain" if out["mean_ic"] < 0 or out["ic_positive_ratio"] < 0.5 else "keep"
+        out["reason"] = f"walk-forward OOS 均值 IC={out['mean_ic']:.4f}，正 IC 比例={out['ic_positive_ratio']:.2%} → {out['action']}"
+    except Exception as e:  # noqa: BLE001
+        out["reason"] = f"滚动重训校验跳过/失败：{e}"
+    return out
+
+
+def monthly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False,
+                daily: pd.DataFrame | None = None, write_report: bool = True, run_model_check: bool = True) -> dict:
+    """每月：触发 T-21 月度挖掘与评审 → 模型滚动重训校验 → 月报。"""
+    out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "research_weekly": {}, "research_monthly": {},
+                 "model_check": {}, "report_path": None, "alerts": [], "ok": True}
+    if dry_run:
+        out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_MONTHLY}
+        out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        return out
+    d = _norm_daily(cfg, daily, offline)
+    ts = _resolve_date(d, date)
+    ds = ts.strftime("%Y-%m-%d")
+    out["date"] = ds
+    trunc = d[d["date"] <= ts].copy()
+    new_alerts: list[dict] = []
+
+    def _alert(level: str, category: str, msg: str) -> None:
+        rec = AL.add_alert(cfg, level, category, msg, date=ds)
+        new_alerts.append(rec)
+
+    # 1) 触发 T-21 月度挖掘与评审（先跑一轮周度挖掘，再做月度晋级评审）
+    try:
+        P = _load_pipeline()
+        rw = P.run_weekly(cfg, daily=d, offline=offline)
+        out["research_weekly"] = {"week": rw.get("week"), "n_candidates": rw.get("n_candidates"),
+                                  "stopped_reason": rw.get("stopped_reason")}
+        rm = P.run_monthly(cfg, now=ds)
+        out["research_monthly"] = {"month": rm.get("month"), "quota_before": rm.get("quota_before"),
+                                   "promoted": rm.get("promoted"), "pending": rm.get("pending"),
+                                   "rows": rm.get("rows").to_dict("records") if isinstance(rm.get("rows"), pd.DataFrame) and len(rm.get("rows")) else []}
+        out["stages"]["research_monthly"] = {"ok": True,
+                                             "note": f"周度挖掘 {rw.get('n_candidates', 0)} 个候选；月度评审待评审 {rm.get('pending', 0)}，晋级 {rm.get('promoted', 0)}"}
+        if rm.get("promoted"):
+            _alert("info", "research", f"月度晋级 {rm.get('promoted')} 个策略进入 paper 观察")
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["research_monthly"] = {"ok": False, "note": f"月度挖掘/评审失败：{e}"}
+        _alert("error", "research", f"月度挖掘/评审失败：{e}")
+
+    # 2) 模型滚动重训校验
+    try:
+        if run_model_check:
+            mc = model_retrain_check(cfg, trunc, date=ts)
+        else:
+            mc = {"checked": False, "ok": True, "action": "skip", "reason": "已配置跳过"}
+        out["model_check"] = mc
+        out["stages"]["model_retrain_check"] = {"ok": bool(mc.get("ok", False)), "note": mc.get("reason", "")}
+        if mc.get("action") == "retrain":
+            _alert("warn", "model", f"模型滚动重训校验建议重训：{mc.get('reason')}")
+    except Exception as e:  # noqa: BLE001
+        out["model_check"] = {"checked": False, "ok": False, "reason": str(e), "action": "skip"}
+        out["stages"]["model_retrain_check"] = {"ok": False, "note": f"模型校验异常：{e}"}
+        _alert("warn", "model", f"模型滚动重训校验异常：{e}")
+
+    # 3) 月报
+    try:
+        L = Ledger(cfg)
+        rdir = RC.report_dir(cfg)
+        rdir.mkdir(parents=True, exist_ok=True)
+        rp = rdir / f"monthly_{ds}.md"
+        mr = RC.build_monthly_report(cfg, ledger=L, daily=d, month_end=ds, out_path=rp, offline=offline)
+        out["report_path"] = mr.get("path") or str(rp)
+        out["stages"]["monthly_report"] = {"ok": True, "note": out["report_path"]}
+    except Exception as e:  # noqa: BLE001
+        out["stages"]["monthly_report"] = {"ok": False, "note": f"月报失败：{e}"}
+        _alert("error", "report", f"月报生成失败：{e}")
+
+    out["alerts"] = new_alerts
+    out["ok"] = all(s.get("ok", True) for s in out["stages"].values())
+    return out
+
+
+# ---------------------------------------------------------------------------
+# CLI: liang auto daily|weekly|monthly
+# ---------------------------------------------------------------------------
+def cmd_auto(args) -> int:
+    cfg = args.cfg
+    offline = bool(getattr(args, "offline", False))
+    dry = bool(getattr(args, "dry_run", False))
+    date = getattr(args, "date", None)
+    sub = getattr(args, "action", None) or getattr(args, "auto_cmd", None) or getattr(args, "cmd", None)
+    if sub is None:
+        for k in ("daily", "weekly", "monthly"):
+            if bool(getattr(args, k, False)):
+                sub = k
+                break
+    if sub is None:
+        sub = "daily"
+    if sub == "weekly":
+        res = weekly_run(cfg, date=date, offline=offline, dry_run=dry)
+    elif sub == "monthly":
+        res = monthly_run(cfg, date=date, offline=offline, dry_run=dry)
+    else:
+        res = daily_run(cfg, date=date, offline=offline, dry_run=dry)
+    tag = "（dry-run）" if dry else ""
+    print(f"[auto {sub}{tag}] 日期 {res.get('date')}：{'成功' if res.get('ok', True) else '存在异常'}")
+    for st, info in (res.get("stages") or {}).items():
+        print(f"  - {st}: {'OK' if info.get('ok', True) else 'FAIL'} — {info.get('note', '')}")
+    if sub == "daily" and not dry:
+        sg = res.get("signal") or {}
+        pp = res.get("paper") or {}
+        print(f"  信号 {sg.get('n', 0)} 条（买 {sg.get('buys', 0)}/卖 {sg.get('sells', 0)}）；"
+              f"撮合：{'跳过' if pp.get('skipped') else ('MISSED ' + str(pp.get('error')) if pp.get('error') else str(pp.get('trades', 0)) + ' 笔')}")
+        if res.get("markers"):
+            print("  标记：" + ", ".join(res["markers"]))
+        if res.get("report_path"):
+            print(f"  日报：{res['report_path']}")
+    if sub == "weekly" and not dry:
+        r = res.get("research") or {}
+        print(f"  候选回测排队：{r.get('n_candidates', 0)} 个（配额剩余 {r.get('quota_left')}）")
+        if res.get("report_path"):
+            print(f"  周报：{res['report_path']}")
+    if sub == "monthly" and not dry:
+        print(f"  模型滚动重训校验：{(res.get('model_check') or {}).get('reason', '')}")
+        if res.get("report_path"):
+            print(f"  月报：{res['report_path']}")
+    for a in res.get("alerts") or []:
+        if a.get("level") in ("warn", "error"):
+            print(f"  ⚠ [{a['level']}] {a['category']}: {a['message']}")
+    return 0 if res.get("ok", True) else 1
