@@ -28,7 +28,7 @@ HANDLERS = {
     "paper": "liang.paper.broker_sim:cmd_paper",
     "fill": "liang.paper.broker_sim:cmd_fill",
     "report": "liang.reports:cmd_report",
-    "strategies": "liang.strategies.registry:cmd_strategies",
+    "strategies": "liang.strategies.lifecycle:cmd_strategies",
     "research.run": "research/pipeline.py:cmd_research",
     "auto": "liang.auto:cmd_auto",
 }
