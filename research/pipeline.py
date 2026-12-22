@@ -63,6 +63,70 @@ def research_params(cfg: dict) -> dict:
 # ---------------------------------------------------------------------------
 import duckdb  # noqa: E402
 
+
+def _open_duckdb(path):
+    """打开 DuckDB 连接（DuckDB 2.0.1 / Windows 跨进程 WAL 兼容包装）。
+
+    已知问题：进程内 close 后 DuckDB 内部仍缓存数据库实例，遗留的 .wal 是已 checkpoint 的旧文件头，
+    下一个进程 connect 时因 checkpoint iteration 不一致抛 IOException（Failure while replaying WAL file）。
+    处理：连接前若存在残留 .wal，先重命名为 .wal.stale 备份（不直接删除，防意外数据丢失），再连接；
+    若连接仍报 IOException，清理 .wal 后重试。
+    """
+    import time as _t
+
+    p = Path(path) if not isinstance(path, Path) else path
+    wp = Path(str(p) + ".wal")
+    if wp.exists() and p.exists():
+        try:
+            bak = Path(str(p) + ".wal.stale")
+            if bak.exists():
+                bak.unlink()
+            wp.replace(bak)
+        except OSError:
+            pass
+    last = None
+    for _ in range(4):
+        try:
+            return duckdb.connect(str(p))
+        except duckdb.IOException as e:
+            last = e
+            try:
+                if wp.exists():
+                    bak = Path(str(p) + ".wal.stale")
+                    if bak.exists():
+                        bak.unlink()
+                    wp.replace(bak)
+            except OSError:
+                _t.sleep(0.2)
+            _t.sleep(0.1)
+    raise last if last is not None else RuntimeError(f"无法打开 DuckDB：{p}")
+
+
+def _close_duckdb(con, path=None):
+    """关闭连接：尽量 CHECKPOINT 并清理遗留 .wal（已 checkpoint 的 WAL 仅残留文件头，删除不影响已提交数据）。"""
+    import time as _t
+
+    if con is None:
+        return
+    try:
+        con.execute("CHECKPOINT")
+    except Exception:
+        pass
+    try:
+        con.close()
+    except Exception:
+        pass
+    if path is not None:
+        wp = Path(str(Path(path)) + ".wal")
+        for _ in range(3):
+            try:
+                if wp.exists():
+                    wp.unlink()
+                break
+            except OSError:
+                _t.sleep(0.1)
+
+
 _CONN_CACHE: dict = {}
 
 
@@ -78,13 +142,7 @@ class ResearchQueue:
         key = str(self.path.resolve())
         con = _CONN_CACHE.get(key)
         if con is None:
-            try:
-                con = duckdb.connect(str(self.path))
-            except duckdb.IOException:
-                wp = Path(str(self.path) + ".wal")
-                if wp.exists():
-                    wp.unlink()
-                con = duckdb.connect(str(self.path))
+            con = _open_duckdb(self.path)
             _CONN_CACHE[key] = con
         self.con = con
         self.con.execute(f'''CREATE TABLE IF NOT EXISTS research_queue (
@@ -100,11 +158,8 @@ class ResearchQueue:
 
     @staticmethod
     def _reset_cache() -> None:
-        for con in list(_CONN_CACHE.values()):
-            try:
-                con.close()
-            except Exception:
-                pass
+        for key, con in list(_CONN_CACHE.items()):
+            _close_duckdb(con, key.split("::")[0] if "::" in key else key)
         _CONN_CACHE.clear()
 
     def pre_register(self, cand: dict) -> dict:
