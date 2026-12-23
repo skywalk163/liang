@@ -19,3 +19,24 @@ from .store import (  # noqa: F401
     write_aux,
     write_daily,
 )
+
+# 另类数据抽象接口（T-1223）：只做导出，不改既有数据层函数
+from .alternative import (  # noqa: F401,E402
+    ALT_COLS,
+    AlternativeDataProvider,
+    LocalAlternativeProvider,
+    LogisticsProvider,
+    NewsSentimentProvider,
+    ProviderRegistry,
+    REGISTRY,
+    SatelliteImageryProvider,
+    get_provider,
+    list_providers,
+    register_provider,
+)
+
+__all__ = [
+    "ALT_COLS", "AlternativeDataProvider", "LocalAlternativeProvider",
+    "NewsSentimentProvider", "SatelliteImageryProvider", "LogisticsProvider",
+    "ProviderRegistry", "REGISTRY", "register_provider", "get_provider", "list_providers",
+]

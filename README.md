@@ -15,23 +15,41 @@
 
 ## 安装
 
-要求 Python ≥ 3.11（本机开发环境 Windows + Python 3.14）。
+要求 Python ≥ 3.11（Windows / macOS / Linux 均可；离线模式不需要联网）。
+
+```bash
+git clone <repo-url> liang
+cd liang
+python -m venv .venv
+```
+
+Windows PowerShell：
 
 ```powershell
-cd G:\dswork\duan-light-merge\liang
-python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+macOS / Linux（bash / zsh）：
+
+```bash
+./.venv/bin/python -m pip install -e ".[dev]"
 ```
 
 - 依赖全部为开源栈：pandas / numpy / pyarrow / duckdb / lightgbm / scikit-learn / PyYAML / plotly / matplotlib / akshare / baostock / requests / pytest。
 - 离线运行（`--offline`）不需要联网：系统会用内置**合成演示数据**（60 只 × 420 交易日，非真实行情）跑通全链路；联网时去掉 `--offline` 通过 akshare/baostock 同步真实行情（首次较慢）。
-- Windows 下 pytest 需要短 TMP/TEMP，统一用 `scripts\verify.py` 运行（脚本内部已设置 `G:\t`/短临时目录与 `PYTHONPATH=src`）。
-- 若不执行 `pip install -e .`，可临时设置 `$env:PYTHONPATH="$PWD\src"` 后用 `python -m liang ...` 调用。
+- 跨平台测试统一用 `scripts/verify.py` 运行（任意 cwd 均可）：`python scripts/verify.py tests/test_cli.py`。脚本自动按 `LIANG_TMP` > `LIANG_SHORT_TMP` > 系统短临时目录解析 TMP/TEMP 与 pytest `cache_dir` / `basetemp`（Windows 优先已有的短目录或 `%TEMP%`，非 Windows 用 `/tmp` 或系统临时目录），并设置 `PYTHONPATH=src`、`LIANG_HOME=<仓库根>`；项目根由脚本位置自动定位，不含本机绝对路径。
+- 若不执行 `pip install -e .`，可临时设置 `PYTHONPATH=src` 后用 `python -m liang ...` 调用（PowerShell：`$env:PYTHONPATH="$PWD\src"`；POSIX：`export PYTHONPATH="$PWD/src"`）。
+- 根目录重定向：全局参数 `--home <dir>` 或环境变量 `LIANG_HOME`（默认仓库根）；短临时目录可用 `LIANG_TMP` / `LIANG_SHORT_TMP` 覆盖；详见 [docs/跨平台与扩展接口.md](docs/跨平台与扩展接口.md)。
 
 ## 快速开始（零环境 → 一条链复现）
 
+```bash
+cd liang
+```
+
+Windows PowerShell：
+
 ```powershell
-cd G:\dswork\duan-light-merge\liang
 $py = ".\.venv\Scripts\python.exe"
 
 # 1) 数据：离线合成演示数据（真实同步去掉 --offline 与 --no-aux）
@@ -52,8 +70,31 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m liang auto monthly --dry-run --offline
 ```
 
+macOS / Linux（bash / zsh）：
+
+```bash
+py="./.venv/bin/python"
+
+# 1) 数据：离线合成演示数据（真实同步去掉 --offline 与 --no-aux）
+$py -m liang data sync --offline --no-aux
+# 2) 因子（18 个因子，落盘 data/factors）
+$py -m liang factor run --offline
+# 3) LightGBM walk-forward 训练（--quick 缩短重训频率）
+$py -m liang train --quick --offline
+# 4) 回测（s1 三因子基线 / lgbm 模型）；生产默认全区间，冒烟可加短区间
+$py -m liang backtest --strategy s1 --offline --start 2024-06-01 --end 2024-08-12
+$py -m liang backtest --strategy lgbm --offline --start 2024-06-01 --end 2024-08-12
+# 5) 模拟盘报告（空台账会提示先跑 signal/paper）
+$py -m liang report --paper --offline
+# 6) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
+$py -m liang auto daily --offline
+# 7) 周度/月度无人值守闭环（研究挖掘、衰减退役复活、模型重训体检、周报/月报）
+$py -m liang auto weekly --dry-run --offline
+$py -m liang auto monthly --dry-run --offline
+```
+
 > 注：`python -m liang` 需在 `src` 可导入时使用（`pip install -e .` 或设置 `PYTHONPATH=src`）；安装后也可直接用 `liang` 命令。
-> 全量测试：`& $py scripts\verify.py`（约数分钟；单文件：`& $py scripts\verify.py tests\test_e2e.py`）。
+> 全量测试：Windows `& $py scripts\verify.py`；POSIX `$py scripts/verify.py`（约数分钟；单文件：`python scripts/verify.py tests/test_e2e.py`）。
 
 ### 常用命令速查
 
@@ -103,7 +144,8 @@ liang/
 │   ├── 梁文锋投资思想.md   # 方法论来源整理
 │   ├── 实验记录.md         # 预注册账本 + 自动追加的 EXP 流水
 │   ├── 决策日志.md         # 规则层 ADR
-│   └── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距）
+│   ├── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距）
+│   └── 跨平台与扩展接口.md # 路径/临时目录约定 + 另类数据与模型扩展接口用法
 ├── research/
 │   └── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级
 ├── src/liang/
@@ -137,6 +179,7 @@ liang/
 | [策划书.md](策划书.md) | 思路篇（梁文锋初级阶段拆解、11 条原则、现实校准）+ 系统设计（含 3.6 两类方法 / 3.7 市场状态 / 3.8 自动研究闭环 / 3.9 执行三环境）+ 策略路线 S1–S6 + 虚拟资金阶梯 + 风险合规 + 里程碑 M0–M8 |
 | [任务书.md](任务书.md) | 22 个可独立派发/验收的任务（T-01 ~ T-22），含交付物、验收标准、默认参数与指标定义 |
 | [docs/总验收报告.md](docs/总验收报告.md) | 样本外指标、分年度、成本敏感性、压力测试、容量、持有期、常青/时效分账、策略×状态矩阵、生命周期事件、与策划书 §7 KPI 对照及差距 |
+| [docs/跨平台与扩展接口.md](docs/跨平台与扩展接口.md) | 跨平台路径/短临时目录（`LIANG_TMP` / `LIANG_SHORT_TMP`）、`--home` / `LIANG_HOME` 重定向、`AlternativeDataProvider` 与 `ScoreModel` 扩展接口说明及可选依赖边界（纯虚拟资金研究，不接实盘） |
 | [docs/实验记录.md](docs/实验记录.md) | 预注册账本（自动研究流水线写入） |
 | [docs/梁文锋投资思想.md](docs/梁文锋投资思想.md) | 方法论来源与 11 条原则 |
 | [docs/决策日志.md](docs/决策日志.md) | 规则层 ADR（如虚拟资金、常青/时效两本账） |
