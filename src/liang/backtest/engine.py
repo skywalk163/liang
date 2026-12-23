@@ -191,10 +191,17 @@ class BacktestEngine:
             initial_cash: float | None = None, strategy_id: str = "s1", rebalance_days: int | None = None,
             enable_core: bool = True, enable_swing: bool = True, enable_short: bool | None = None,
             core_total: float | None = None, swing_total: float | None = None, risk_overlay: bool = True,
-            max_days: int | None = None, trigger_fn=None) -> BacktestResult:
+            max_days: int | None = None, trigger_fn=None,
+           signal_fn=None, audit_log: list[dict] | None = None) -> BacktestResult:
         b = self.b
         cash = float(initial_cash if initial_cash is not None else b.get("initial_cash", 80000))
         init_cash = cash
+        replay_mode = signal_fn is not None
+
+        def _audit_reject(d, code: str, side: str, reason: str) -> None:
+            if audit_log is not None:
+                audit_log.append({"date": pd.Timestamp(d).strftime("%Y-%m-%d"), "code": str(code).zfill(6),
+                                  "side": side, "status": "rejected", "reason": reason})
         lot = int(b.get("lot_size", 100))
         top_k = int(b.get("top_k", 50))
         core_k = int(b.get("top_k_core", 40))
@@ -271,6 +278,9 @@ class BacktestEngine:
                 ok, why = rules.can_sell(code, r, exclude_limit_down=bool(self.cfg.get("universe", {}).get("exclude_limit_down_sell", True)),
                                          exclude_paused=bool(self.cfg.get("universe", {}).get("exclude_paused", True)))
                 if not ok:
+                    _audit_reject(d, code, "sell", "no_open_price" if why == "paused" else why)
+                    if replay_mode:
+                        continue  # 信号回放审计：与模拟盘一致，当日不成交不顺延
                     order["last_block"] = why
                     carried_sells.append(order)
                     continue
@@ -320,10 +330,16 @@ class BacktestEngine:
                     code = t.code
                     if code in sold_codes or code in positions:
                         continue  # 已有持仓（不论哪本账）不重复加仓，避免跨账叠加超限
+                    if t.holding_type == "short" and not short_on:
+                        _audit_reject(d, code, "buy", "short_disabled")
+                        continue
                     r = self._row(d, code)
                     ok, why = rules.can_buy(code, r, exclude_limit_up=bool(self.cfg.get("universe", {}).get("exclude_limit_up_buy", True)),
                                             exclude_paused=bool(self.cfg.get("universe", {}).get("exclude_paused", True)))
                     if not ok:
+                        _audit_reject(d, code, "buy", "no_open_price" if why == "paused" else why)
+                        if replay_mode:
+                            continue
                         t.retries += 1
                         if t.retries <= 3:  # 顺延（最多 3 日）
                             carried_buys.append(t)
@@ -350,9 +366,11 @@ class BacktestEngine:
                                     swing_val += _p.shares * (_op if _op else _p.last_price)
                             budget = min(budget, max(0.0, swing_total * equity_open - swing_val))
                     if budget <= 0:
+                        _audit_reject(d, code, "buy", "budget_too_small")
                         continue
                     px = cost_mod.fill_price(float(r["open"]), "buy", self.costs)
                     shares = rules.round_lot(budget / px, lot)
+                    sh0 = shares
                     # 现金约束（含费用）
                     while shares > 0:
                         amount = shares * px
@@ -361,6 +379,8 @@ class BacktestEngine:
                             break
                         shares -= lot
                     if shares <= 0:
+                        _audit_reject(d, code, "buy",
+                                      "round_lot_zero" if sh0 <= 0 else "insufficient_cash")
                         continue
                     amount = shares * px
                     fee = cost_mod.trade_fee(amount, "buy", self.costs)
@@ -496,6 +516,43 @@ class BacktestEngine:
                     if t.code not in have_buy:
                         pending_buys.append(t)
                         have_buy.add(t.code)
+            elif replay_mode:
+                sig = signal_fn(d)
+                if sig is not None and len(sig) and "code" in sig.columns and "action" in sig.columns:
+                    sig_df = sig.copy()
+                    sig_df["code"] = sig_df["code"].astype(str).str.zfill(6)
+                    new_sells: list[dict] = []
+                    new_buys: list[Target] = []
+                    for _, r in sig_df.iterrows():
+                        c = str(r["code"])
+                        act = str(r["action"]).strip().lower()
+                        if act in ("卖", "sell") or act.startswith("卖"):
+                            if c in positions and not any(o["code"] == c for o in pending_sells):
+                                new_sells.append({"code": c, "reason": "signal_sell", "shares": None})
+                        elif act in ("买", "buy") or act.startswith("买"):
+                            if c in positions or c in sold_codes or any(t.code == c for t in pending_buys):
+                                continue
+                            ht = str(r.get("holding_type", "swing") or "swing")
+                            try:
+                                tw = float(r.get("target_weight", max_weight))
+                            except (TypeError, ValueError):
+                                tw = max_weight
+                            w = min(max(tw, 0.0), max_weight)
+                            try:
+                                sc = float(r.get("score", 0.0) or 0.0)
+                            except (TypeError, ValueError):
+                                sc = 0.0
+                            sid_r = str(r.get("strategy_id", strategy_id) or strategy_id)
+                            new_buys.append(Target(code=c, weight=w, holding_type=ht, strategy_id=sid_r, score=sc))
+                    pending_sells = [o for o in pending_sells if o["code"] in positions]
+                    pending_sells = self._merge_sells(pending_sells, new_sells)
+                    sell_codes = {o["code"] for o in pending_sells}
+                    pending_buys = [t for t in pending_buys if t.code not in sell_codes and t.code not in positions]
+                    have_buy = {t.code for t in pending_buys}
+                    for t in new_buys:
+                        if t.code not in have_buy and t.code not in sell_codes and t.code not in positions:
+                            pending_buys.append(t)
+                            have_buy.add(t.code)
             elif is_rebal and (score_fn is not None or targets_fn is not None):
                 if targets_fn is not None:
                     targets = targets_fn(d, {"positions": positions, "equity": equity, "cash": cash, "day": i})
@@ -576,7 +633,7 @@ class BacktestEngine:
                     pending_buys = [t for t in pending_buys if t.code not in sell_codes]
 
             # 调仓日记录持仓快照
-            if (is_rebal or threshold_mode) and positions:
+            if (is_rebal or threshold_mode or replay_mode) and positions:
                 for c, p in positions.items():
                     val = p.shares * p.last_price
                     hold_rows.append({"date": d, "code": c, "weight": val / equity if equity > 0 else 0.0,

@@ -20,8 +20,10 @@ import pandas as pd
 from . import alerts as AL
 from .config import outputs_dir, repo_root
 from .paper import broker_sim as BS
+from .paper import consistency_audit as CA
 from .paper import reconcile as RC
 from .paper import signals as SIG
+from .paper import verdict as FV
 from .paper.ledger import Ledger
 from .regime import detector as RD
 from .regime import matrix as RM
@@ -54,8 +56,8 @@ def reg_path(cfg: dict) -> Path:
     return Path(cfg.get("_root", ".")) / "data" / "strategies" / "registry.duckdb"
 
 
-STAGES_DAILY = ["sync", "factors", "regime", "lifecycle", "target_weights", "signal", "paper", "report"]
-STAGES_WEEKLY = ["decay", "revive", "research_queue", "weekly_report"]
+STAGES_DAILY = ["sync", "factors", "regime", "lifecycle", "target_weights", "signal", "paper", "forward_verdict", "report"]
+STAGES_WEEKLY = ["decay", "revive", "research_queue", "consistency_audit", "weekly_report"]
 STAGES_MONTHLY = ["research_monthly", "model_retrain_check", "monthly_report"]
 
 
@@ -242,6 +244,15 @@ def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFram
             L.append(f"| {pd.Timestamp(r['date']).strftime('%Y-%m-%d')} | {float(r.get('equity', float('nan'))):.2f} | "
                      f"{float(r.get('cash', float('nan'))):.2f} | {float(r.get('market_value', float('nan'))):.2f} |")
     L.append("")
+    fv = res.get("forward_verdict")
+    if fv:
+        L.append("## 前向验证判决")
+        L.append("")
+        if isinstance(fv, dict) and fv.get("status") == "error":
+            L.append(f"- 前向判决失败/跳过：{fv.get('reason', '—')}")
+        else:
+            L.append(FV.format_verdict_markdown(fv))
+        L.append("")
     L.append("## 异常与 MISSED 标记")
     L.append("")
     markers = res.get("markers") or []
@@ -263,8 +274,8 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
               daily: pd.DataFrame | None = None, write_report: bool = True) -> dict:
     """每日盘后无人值守闭环。返回结果 dict（含各阶段状态、信号、撮合、报表路径、告警）。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "regime": {}, "target_weights": {},
-                 "weights_info": {}, "signal": {}, "paper": {}, "lifecycle": pd.DataFrame(), "report_path": None,
-                 "alerts": [], "markers": [], "ok": True}
+                 "weights_info": {}, "signal": {}, "paper": {}, "forward_verdict": {}, "lifecycle": pd.DataFrame(),
+                 "report_path": None, "alerts": [], "markers": [], "ok": True}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_DAILY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
@@ -395,6 +406,34 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
         out["ok"] = False
         _alert("error", "paper", f"{ds} 虚拟撮合异常：{e}")
 
+    # 7.5) 前向纸面测试统计判决（只做纸上判决/标记/告警，不做任何真实交易动作）
+    try:
+        fv_cfg = ((cfg.get("paper") or {}).get("forward_verdict") or {})
+        expected: dict = {}
+        if fv_cfg.get("expected_sharpe") is not None:
+            expected["sharpe"] = float(fv_cfg["expected_sharpe"])
+        if fv_cfg.get("expected_max_drawdown") is not None:
+            expected["max_drawdown"] = float(fv_cfg["expected_max_drawdown"])
+        eq_now = L.equity_series()
+        verdict = FV.evaluate_forward_verdict(eq_now, expected=expected or None, cfg=cfg, as_of=ts)
+        out["forward_verdict"] = verdict
+        st = str(verdict.get("status", "insufficient"))
+        out["stages"]["forward_verdict"] = {
+            "ok": True,
+            "note": f"前向判决 {st}（样本 {verdict.get('sample_days', 0)} 日）：{verdict.get('reason', '')}"[:300],
+        }
+        if st in ("review", "downgrade"):
+            marker = "FORWARD_VERDICT_" + st.upper()
+            if marker not in out["markers"]:
+                out["markers"].append(marker)
+            _alert("warn" if st == "review" else "error", "forward_verdict",
+                   f"{ds} 前向判决 {st}：{verdict.get('reason', '')}")
+    except Exception as e:  # noqa: BLE001
+        out["forward_verdict"] = {"status": "error", "reason": str(e)}
+        out["stages"]["forward_verdict"] = {"ok": False, "note": f"前向判决失败：{e}"}
+        out["markers"].append("FORWARD_VERDICT_FAILED")
+        _alert("error", "forward_verdict", f"{ds} 前向判决失败：{e}")
+
     # 漏跑检测：最近交易日若有未撮合且非当日 → 标 MISSED
     try:
         acc = L.equity_series()
@@ -467,7 +506,7 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
                write_report: bool = True) -> dict:
     """每周：衰减/退役/复活处理 → 候选回测排队（T-21）→ 周报。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "decay": pd.DataFrame(), "revive": [],
-                 "research": {}, "report_path": None, "alerts": [], "ok": True}
+                 "research": {}, "consistency_audit": {}, "report_path": None, "alerts": [], "ok": True}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_WEEKLY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
@@ -534,6 +573,45 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
         out["stages"]["research_queue"] = {"ok": False, "note": f"研究流水线失败：{e}"}
         _alert("error", "research", f"每周候选回测排队失败：{e}")
 
+    # 3.5) 可选：回测-模拟盘一致性审计（默认关闭；失败/无数据安全降级，不阻断周报）
+    try:
+        ca_cfg = ((cfg.get("paper") or {}).get("consistency_audit") or {})
+        enabled = bool(ca_cfg.get("enabled", False))
+        if not enabled:
+            out["consistency_audit"] = {"ran": False, "reason": "disabled"}
+            out["stages"]["consistency_audit"] = {"ok": True, "note": "未启用（paper.consistency_audit.enabled=true 可开启）"}
+        else:
+            sig_dates = [x for x in SIG.list_signal_dates(cfg) if str(x) <= ds][-5:]
+            frames = []
+            for sd in sig_dates:
+                sdf = SIG.load_signal(cfg, sd)
+                if sdf is not None and len(sdf):
+                    frames.append(sdf)
+            if not frames:
+                out["consistency_audit"] = {"ran": False, "reason": "no_signals"}
+                out["stages"]["consistency_audit"] = {"ok": True, "note": "无盘后信号文件，跳过一致性审计"}
+            else:
+                signals = pd.concat(frames, ignore_index=True)
+                report = CA.audit_consistency(cfg, trunc, signals)
+                rdir = RC.report_dir(cfg)
+                paths = CA.write_consistency_report(report, rdir / f"consistency_{ds}")
+                summary = {k: report.get(k) for k in ("consistent", "defect_count", "n_fills_backtest",
+                                                      "n_fills_paper", "n_rejects_backtest", "n_rejects_paper")}
+                summary.update({"ran": True, "report_json": paths["json"], "report_md": paths["md"]})
+                out["consistency_audit"] = summary
+                ok_ca = bool(report.get("consistent"))
+                out["stages"]["consistency_audit"] = {
+                    "ok": ok_ca,
+                    "note": f"一致性审计{'通过' if ok_ca else '发现工程缺陷'}：差异 {report.get('defect_count', 0)} 项，报告 {paths['json']}",
+                }
+                if not ok_ca:
+                    _alert("error", "consistency_audit",
+                           f"{ds} 回测-模拟盘一致性审计发现 {report.get('defect_count', 0)} 项差异")
+    except Exception as e:  # noqa: BLE001
+        out["consistency_audit"] = {"ran": False, "reason": f"error: {e}"}
+        out["stages"]["consistency_audit"] = {"ok": True, "note": f"一致性审计跳过/失败：{e}"}
+        _alert("warn", "consistency_audit", f"{ds} 一致性审计跳过/失败：{e}")
+
     # 4) 周报
     try:
         rdir = RC.report_dir(cfg)
@@ -541,6 +619,24 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
         rp = rdir / f"weekly_{ds}.md"
         wr = RC.build_weekly_report(cfg, ledger=L, daily=d, week_end=ds, out_path=rp, offline=offline)
         out["report_path"] = wr.get("path") or str(rp)
+        # 把前向一致性审计摘要追加进周报（不修改 reconcile 既有行为）
+        ca = out.get("consistency_audit") or {}
+        if ca is not None:
+            try:
+                txt = Path(out["report_path"]).read_text(encoding="utf-8")
+                if "## 回测-模拟盘一致性审计" not in txt:
+                    sec = ["", "## 回测-模拟盘一致性审计", ""]
+                    if ca.get("ran"):
+                        sec.append(f"- 结论：{'一致（通过）' if ca.get('consistent') else '发现不一致（工程缺陷）'}；差异 {ca.get('defect_count', 0)} 项")
+                        sec.append(f"- 回测成交 {ca.get('n_fills_backtest', 0)} 笔 / 模拟成交 {ca.get('n_fills_paper', 0)} 笔；"
+                                   f"拒绝 {ca.get('n_rejects_backtest', 0)} / {ca.get('n_rejects_paper', 0)} 笔")
+                        sec.append(f"- 报告：{ca.get('report_md', '—')}")
+                    else:
+                        sec.append(f"- 未运行：{ca.get('reason', '—')}")
+                    sec.append("")
+                    Path(out["report_path"]).write_text(txt.rstrip() + "\n" + "\n".join(sec), encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
         out["stages"]["weekly_report"] = {"ok": True, "note": out["report_path"]}
     except Exception as e:  # noqa: BLE001
         out["stages"]["weekly_report"] = {"ok": False, "note": f"周报失败：{e}"}

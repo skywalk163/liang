@@ -52,13 +52,20 @@ def _benchmark_value(cfg: dict, daily: pd.DataFrame, ds: str) -> float | None:
 
 def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None = None,
               signal_df: pd.DataFrame | None = None, auto_signal: bool = True,
-              strategy_id: str = "s1", initial_cash: float | None = None) -> dict:
+              strategy_id: str = "s1", initial_cash: float | None = None,
+              audit: list[dict] | None = None) -> dict:
     """对某交易日执行虚拟撮合（用上一交易日的盘后信号，按当日开盘价成交），幂等。
 
     - 当日已撮合过 → 返回 {"skipped": True}；
     - 若上一交易日信号文件缺失且 auto_signal → 自动用 ≤ 上一日数据生成信号（盲测因果）；
-    - 当日无行情 → 记 MISSED 并返回 {"error": "no_data"}。
+    - 当日无行情 → 记 MISSED 并返回 {"error": "no_data"}；
+    - ``audit`` 可选传入列表：记录无法成交的拒绝原因（供回测-模拟一致性审计逐笔对账），
+      不改变既有撮合行为与返回结构。
     """
+    def _reject(code: str, side: str, reason: str) -> None:
+        if audit is not None:
+            audit.append({"date": ds, "code": str(code).zfill(6), "side": side,
+                          "status": "rejected", "reason": reason})
     L = ledger if ledger is not None else Ledger(cfg)
     daily = _store.apply_adj_prices(daily.copy())
     daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
@@ -138,6 +145,7 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
             continue
         op = open_px(c)
         if op is None:
+            _reject(c, "sell", "no_open_price")
             continue  # 停牌/无开盘价：当日不成交
         px = cost_mod.fill_price(op, "sell", costs)
         sh = int(p["shares"])
@@ -157,15 +165,21 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
             continue
         op = open_px(c)
         if op is None:
+            _reject(c, "buy", "no_open_price")
             continue
         px = cost_mod.fill_price(op, "buy", costs)
         w = min(float(r.get("target_weight", max_w)), max_w)
         if str(r.get("holding_type", "swing")) == "short" and not short_on:
+            _reject(c, "buy", "short_disabled")
             continue  # 短线子策略关闭时不买短线仓
         budget = w * equity_open
+        if budget <= 0:
+            _reject(c, "buy", "budget_too_small")
+            continue
         if str(r.get("holding_type", "swing")) == "short":
             budget = min(budget, max(0.0, short_cap * equity_open - short_val))
-        sh = _round_lot(budget / px)
+        sh0 = _round_lot(budget / px)
+        sh = sh0
         while sh > 0:
             amount = sh * px
             fee = cost_mod.trade_fee(amount, "buy", costs)
@@ -173,6 +187,7 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
                 break
             sh -= LOT
         if sh <= 0:
+            _reject(c, "buy", "round_lot_zero" if sh0 <= 0 else "insufficient_cash")
             continue
         amount = sh * px
         fee = cost_mod.trade_fee(amount, "buy", costs)
