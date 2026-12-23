@@ -36,7 +36,7 @@ macOS / Linux（bash / zsh）：
 ```
 
 - 依赖全部为开源栈：pandas / numpy / pyarrow / duckdb / lightgbm / scikit-learn / PyYAML / plotly / matplotlib / akshare / baostock / requests / pytest。
-- 离线运行（`--offline`）不需要联网：系统会用内置**合成演示数据**（60 只 × 420 交易日，非真实行情）跑通全链路；联网时去掉 `--offline` 通过 akshare/baostock 同步真实行情（首次较慢）。
+- 离线运行（`--offline`）不需要联网：已有本地数据时直接复用；在空数据目录下会用内置**合成演示数据**（60 只 × 420 交易日，非真实行情）跑通全链路。联网时去掉 `--offline` 通过 akshare/baostock 同步真实行情（首次较慢）。
 - 跨平台测试统一用 `scripts/verify.py` 运行（任意 cwd 均可）：`python scripts/verify.py tests/test_cli.py`。脚本自动按 `LIANG_TMP` > `LIANG_SHORT_TMP` > 系统短临时目录解析 TMP/TEMP 与 pytest `cache_dir` / `basetemp`（Windows 优先已有的短目录或 `%TEMP%`，非 Windows 用 `/tmp` 或系统临时目录），并设置 `PYTHONPATH=src`、`LIANG_HOME=<仓库根>`；项目根由脚本位置自动定位，不含本机绝对路径。
 - 若不执行 `pip install -e .`，可临时设置 `PYTHONPATH=src` 后用 `python -m liang ...` 调用（PowerShell：`$env:PYTHONPATH="$PWD\src"`；POSIX：`export PYTHONPATH="$PWD/src"`）。
 - 根目录重定向：全局参数 `--home <dir>` 或环境变量 `LIANG_HOME`（默认仓库根）；短临时目录可用 `LIANG_TMP` / `LIANG_SHORT_TMP` 覆盖；详见 [docs/跨平台与扩展接口.md](docs/跨平台与扩展接口.md)。
@@ -51,8 +51,10 @@ Windows PowerShell：
 
 ```powershell
 $py = ".\.venv\Scripts\python.exe"
+# 0) 让当前仓库源码立即可导入；即使还没成功执行 pip install -e . 也能直接运行
+$env:PYTHONPATH = "$PWD\src"
 
-# 1) 数据：离线合成演示数据（真实同步去掉 --offline 与 --no-aux）
+# 1) 数据：离线同步/复用本地数据（真实同步去掉 --offline 与 --no-aux）
 & $py -m liang data sync --offline --no-aux
 # 2) 因子（18 个因子，落盘 data/factors）
 & $py -m liang factor run --offline
@@ -61,10 +63,10 @@ $py = ".\.venv\Scripts\python.exe"
 # 4) 回测（s1 三因子基线 / lgbm 模型）；生产默认全区间，冒烟可加短区间
 & $py -m liang backtest --strategy s1 --offline --start 2024-06-01 --end 2024-08-12
 & $py -m liang backtest --strategy lgbm --offline --start 2024-06-01 --end 2024-08-12
-# 5) 模拟盘报告（空台账会提示先跑 signal/paper）
-& $py -m liang report --paper --offline
-# 6) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
+# 5) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
 & $py -m liang auto daily --offline
+# 6) 模拟盘报告（先跑上一步 auto daily 填充虚拟台账；空台账会提示先跑 signal/paper）
+& $py -m liang report --paper --offline
 # 7) 周度/月度无人值守闭环（研究挖掘、衰减退役复活、模型重训体检、周报/月报）
 & $py -m liang auto weekly --dry-run --offline
 & $py -m liang auto monthly --dry-run --offline
@@ -74,8 +76,10 @@ macOS / Linux（bash / zsh）：
 
 ```bash
 py="./.venv/bin/python"
+# 0) 让当前仓库源码立即可导入；即使还没成功执行 pip install -e . 也能直接运行
+export PYTHONPATH="$PWD/src"
 
-# 1) 数据：离线合成演示数据（真实同步去掉 --offline 与 --no-aux）
+# 1) 数据：离线同步/复用本地数据（真实同步去掉 --offline 与 --no-aux）
 $py -m liang data sync --offline --no-aux
 # 2) 因子（18 个因子，落盘 data/factors）
 $py -m liang factor run --offline
@@ -84,16 +88,34 @@ $py -m liang train --quick --offline
 # 4) 回测（s1 三因子基线 / lgbm 模型）；生产默认全区间，冒烟可加短区间
 $py -m liang backtest --strategy s1 --offline --start 2024-06-01 --end 2024-08-12
 $py -m liang backtest --strategy lgbm --offline --start 2024-06-01 --end 2024-08-12
-# 5) 模拟盘报告（空台账会提示先跑 signal/paper）
-$py -m liang report --paper --offline
-# 6) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
+# 5) 每日无人值守闭环：同步→因子→regime→生命周期→目标权重→盘后信号→虚拟撮合→日报/告警
 $py -m liang auto daily --offline
+# 6) 模拟盘报告（先跑上一步 auto daily 填充虚拟台账；空台账会提示先跑 signal/paper）
+$py -m liang report --paper --offline
 # 7) 周度/月度无人值守闭环（研究挖掘、衰减退役复活、模型重训体检、周报/月报）
 $py -m liang auto weekly --dry-run --offline
 $py -m liang auto monthly --dry-run --offline
 ```
 
-> 注：`python -m liang` 需在 `src` 可导入时使用（`pip install -e .` 或设置 `PYTHONPATH=src`）；安装后也可直接用 `liang` 命令。
+**预期效果**（下面是本机实测的参考输出，具体数字随日期与本地数据变化）：
+
+```text
+[liang] data sync 完成：codes=459 rows=834841 latest=2026-12-22
+[liang] 因子计算完成：date=2026-12-22 股票数=459 因子数=18 缺失率=0.0011
+[liang] LightGBM walk-forward 完成：重训 46 次，预测 832626 行（1814 个交易日）
+[liang] S1 vol_20：总收益 -1.07%，超额 27.80%，回撤 1.73%，成交 121 笔 -> backtest_s1_vol_20_*.html
+[liang] lgbm：总收益 -1.46%，年化 -7.15%，超额 25.92%，回撤 1.68%，成交 186 笔 -> backtest_lgbm_*.html
+[auto daily] 日期 2026-12-22：成功
+  - factors: OK — 因子打分 459 只
+  - regime: OK — 当前状态 range|high|balanced|warm
+  - signal: OK — 50 条（买 50 / 卖 0）
+  - paper: OK — 成交 38 笔，持仓 38 只，净值 79920.16
+  - forward_verdict: OK — 前向判决 insufficient（样本不足，继续纸面观察）
+[report --paper] 对账 1 天：最大偏差 0.10%（阈值 5%，超阈 0 天）；缺跑 0 天
+```
+
+> 跑完后直接打开 `outputs/reports/backtest_*.html`（回测报告）与 `outputs/reports/daily_*.md`（每日闭环日报），即可看到完整链路结果。
+> 注：`python -m liang` 需在 `src` 可导入时使用；上面快速开始已设置 `PYTHONPATH=src`，无需先装包。若已执行 `pip install -e .`，也可直接用 `liang` 命令。
 > 全量测试：Windows `& $py scripts\verify.py`；POSIX `$py scripts/verify.py`（约数分钟；单文件：`python scripts/verify.py tests/test_e2e.py`）。
 
 ### 常用命令速查
