@@ -521,7 +521,7 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
     # 3) 候选回测排队（T-21 自动研究流水线 · 周度挖掘）
     try:
         P = _load_pipeline()
-        r = P.run_weekly(cfg, daily=d, offline=offline, n_candidates=n_candidates, seed=seed)
+        r = P.run_weekly(cfg, daily=d, offline=offline, n_candidates=n_candidates, seed=seed, now=ts)
         out["research"] = {"week": r.get("week"), "quota_left": r.get("quota_left"), "n_candidates": r.get("n_candidates"),
                            "stopped_reason": r.get("stopped_reason"), "log_path": r.get("log_path"),
                            "results": r.get("results").to_dict("records") if isinstance(r.get("results"), pd.DataFrame) and len(r.get("results")) else []}
@@ -623,10 +623,10 @@ def monthly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fal
     # 1) 触发 T-21 月度挖掘与评审（先跑一轮周度挖掘，再做月度晋级评审）
     try:
         P = _load_pipeline()
-        rw = P.run_weekly(cfg, daily=d, offline=offline)
+        rw = P.run_weekly(cfg, daily=d, offline=offline, now=ts)
         out["research_weekly"] = {"week": rw.get("week"), "n_candidates": rw.get("n_candidates"),
                                   "stopped_reason": rw.get("stopped_reason")}
-        rm = P.run_monthly(cfg, now=ds)
+        rm = P.run_monthly(cfg, now=ts)
         out["research_monthly"] = {"month": rm.get("month"), "quota_before": rm.get("quota_before"),
                                    "promoted": rm.get("promoted"), "pending": rm.get("pending"),
                                    "rows": rm.get("rows").to_dict("records") if isinstance(rm.get("rows"), pd.DataFrame) and len(rm.get("rows")) else []}

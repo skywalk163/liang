@@ -324,3 +324,31 @@ def test_install_tasks_ps1_dry_run():
     assert "[dry-run]" in out
     assert "liang-auto-daily" in out and "liang-auto-weekly" in out and "liang-auto-monthly" in out
     assert "17:30" in out and "周六" in out and "auto monthly" in out
+
+def test_weekly_run_uses_requested_date_for_quota_week(tmp_path):
+    """历史日期回放：周度研究配额必须按传入日期所属 ISO 周计，而不是系统当前周。"""
+    cfg = _cfg(tmp_path)
+    daily = _daily()
+    udates = sorted(pd.to_datetime(daily["date"]).dt.normalize().unique())
+    picked: dict[tuple[int, int], pd.Timestamp] = {}
+    for d in reversed(udates):
+        iso = pd.Timestamp(d).isocalendar()
+        picked.setdefault((int(iso[0]), int(iso[1])), pd.Timestamp(d))
+        if len(picked) >= 2:
+            break
+    two = sorted(picked.values())
+    d1, d2 = two[0].strftime("%Y-%m-%d"), two[1].strftime("%Y-%m-%d")
+    def _tag(ds):
+        iso = pd.Timestamp(ds).isocalendar()
+        return f"{int(iso[0])}W{int(iso[1]):02d}"
+    w1, w2 = _tag(d1), _tag(d2)
+    assert w1 != w2
+    out1 = AUTO.weekly_run(cfg, date=d1, offline=True, daily=daily, n_candidates=2, seed=5)
+    assert out1["ok"] is True and out1["research"]["week"] == w1
+    assert out1["research"]["n_candidates"] == 2
+    again = AUTO.weekly_run(cfg, date=d1, offline=True, daily=daily, n_candidates=2, seed=5)
+    assert again["research"]["week"] == w1 and again["research"]["n_candidates"] == 0
+    assert "上限" in (again["research"].get("stopped_reason") or "")
+    out2 = AUTO.weekly_run(cfg, date=d2, offline=True, daily=daily, n_candidates=1, seed=5)
+    assert out2["research"]["week"] == w2 and out2["research"]["n_candidates"] == 1
+
