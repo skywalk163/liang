@@ -7,12 +7,33 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
+
+
+def _resolve_short_tmp() -> Path:
+    """短临时目录：LIANG_TMP / LIANG_SHORT_TMP > 系统短目录（跨平台，无硬编码路径）。"""
+    for key in ("LIANG_TMP", "LIANG_SHORT_TMP"):
+        raw = (os.environ.get(key) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    if os.name == "nt":
+        cands = []
+        for raw in (r"C:\t", os.environ.get("TEMP", ""), tempfile.gettempdir()):
+            if raw and Path(raw).exists() and Path(raw).is_dir():
+                cands.append(Path(raw))
+        if cands:
+            return min(cands, key=lambda p: len(str(p)))
+        return Path(tempfile.gettempdir())
+    for raw in ("/tmp", tempfile.gettempdir()):
+        if raw and Path(raw).exists() and Path(raw).is_dir():
+            return Path(raw)
+    return Path(tempfile.gettempdir())
 
 
 def _prep_home(tmp: Path) -> Path:
@@ -29,8 +50,13 @@ def _prep_home(tmp: Path) -> Path:
 
 
 def run_cli(home: Path, *args: str, timeout: int = 600) -> subprocess.CompletedProcess:
+    short_tmp = _resolve_short_tmp()
+    try:
+        short_tmp.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "PYTHONIOENCODING": "utf-8", "LIANG_HOME": str(home),
-           "TMP": r"G:\dswork\duan-light-merge\lt", "TEMP": r"G:\dswork\duan-light-merge\lt"}
+           "TMP": str(short_tmp), "TEMP": str(short_tmp)}
     return subprocess.run([PY, "-m", "liang", "--home", str(home), *args], cwd=str(ROOT),
                           capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
                           timeout=timeout)
