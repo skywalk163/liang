@@ -21,6 +21,8 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+from ..data import store as _store
+
 BASE_FIELDS = (
     "open", "high", "low", "close", "pre_close",
     "volume", "amount", "turnover", "adj_factor",
@@ -38,7 +40,7 @@ def to_panel(daily: pd.DataFrame, fields: tuple[str, ...] = BASE_FIELDS) -> dict
     """日线长表 -> {field: date×code 宽表}（日期为索引，代码为列，升序）。"""
     if daily is None or len(daily) == 0:
         raise ExprError("日线为空，无法构造因子面板")
-    df = daily.copy()
+    df = _store.apply_adj_prices(daily.copy())
     df["date"] = pd.to_datetime(df["date"])
     df["code"] = df["code"].astype(str).str.zfill(6)
     panel: dict[str, pd.DataFrame] = {}

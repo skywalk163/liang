@@ -259,3 +259,21 @@ def load_table(path: str | Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
     return pd.read_parquet(path)
+
+def apply_adj_prices(daily: pd.DataFrame) -> pd.DataFrame:
+    """把后复权因子应用到 OHLC/pre_close，返回新表（幂等）。
+
+    adj_factor 为「后复权价 / 不复权价」按末日归一后的比值。价格乘因子后
+    把 adj_factor 置 1.0，重复调用不会二次调整；volume/amount/turnover 不变。
+    """
+    if daily is None or len(daily) == 0 or "adj_factor" not in getattr(daily, "columns", []):
+        return daily
+    out = daily.copy()
+    af = pd.to_numeric(out["adj_factor"], errors="coerce").fillna(1.0).astype(float)
+    if bool((af == 1.0).all()):
+        return out
+    for col in ("open", "high", "low", "close", "pre_close"):
+        if col in out.columns:
+            out[col] = pd.to_numeric(out[col], errors="coerce") * af
+    out["adj_factor"] = 1.0
+    return out

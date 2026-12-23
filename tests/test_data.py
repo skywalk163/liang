@@ -112,3 +112,28 @@ def test_live_akshare_smoke():
     assert set(store.DAILY_COLUMNS) <= set(df.columns)
     idx = sources.fetch_index_daily_ak("000906", "2024-01-02", "2024-01-31")
     assert len(idx) >= 15 and idx["close"].gt(0).all()
+
+def test_apply_adj_prices_scales_prices_idempotent_and_panel():
+    from liang.data import store
+    from liang.factors import expr
+    df = pd.DataFrame({
+        "date": ["2024-01-02", "2024-01-03"],
+        "code": ["000001", "000001"],
+        "open": [10.0, 8.0], "high": [11.0, 9.0], "low": [9.5, 7.5],
+        "close": [10.5, 8.5], "pre_close": [10.0, 8.4],
+        "volume": [1000.0, 1200.0], "amount": [1.0e4, 1.0e4],
+        "turnover": [0.01, 0.02], "adj_factor": [1.0, 0.5], "is_st": [False, False],
+    })
+    out = store.apply_adj_prices(df)
+    assert out.loc[1, "close"] == pytest.approx(4.25)
+    assert out.loc[1, "open"] == pytest.approx(4.0)
+    assert out.loc[1, "high"] == pytest.approx(4.5)
+    assert out.loc[1, "low"] == pytest.approx(3.75)
+    assert out.loc[1, "pre_close"] == pytest.approx(4.2)
+    assert out.loc[1, "volume"] == 1200.0 and out.loc[1, "amount"] == 1.0e4
+    assert (out["adj_factor"] == 1.0).all()
+    out2 = store.apply_adj_prices(out)
+    assert out2.loc[1, "close"] == pytest.approx(4.25)
+    panel = expr.to_panel(df)
+    assert panel["close"].iloc[-1, 0] == pytest.approx(4.25)
+    assert df.loc[1, "close"] == pytest.approx(8.5)

@@ -100,7 +100,7 @@ class BacktestEngine:
         self.cfg = cfg
         self.b = cfg.get("backtest", {}) or {}
         self.costs = cost_mod.CostModel.from_cfg(cfg)
-        daily = daily.copy()
+        daily = store.apply_adj_prices(daily.copy())
         daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
         daily["code"] = daily["code"].astype(str).str.zfill(6)
         self.daily = daily

@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ..backtest import costs as cost_mod
+from ..data import store as _store
 from ..strategies import baselines as B
 from . import signals as SIG
 from .ledger import Ledger
@@ -59,7 +60,7 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
     - 当日无行情 → 记 MISSED 并返回 {"error": "no_data"}。
     """
     L = ledger if ledger is not None else Ledger(cfg)
-    daily = daily.copy()
+    daily = _store.apply_adj_prices(daily.copy())
     daily["date"] = pd.to_datetime(daily["date"]).dt.normalize()
     daily["code"] = daily["code"].astype(str).str.zfill(6)
     dates = sorted(daily["date"].unique())
