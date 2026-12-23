@@ -252,7 +252,10 @@ def hold_period_distribution(result_or_trades) -> pd.DataFrame:
     if tr is None or len(tr) == 0:
         return pd.DataFrame(columns=cols)
     df = pd.DataFrame(tr).copy()
-    if "hold_days" not in df.columns:
+    if "side" in df.columns and len(df):
+        # 回测 trades 同时含 buy/sell：持有期只统计已平仓的卖出单（买入单 hold_days=0，不能计入分母）
+        df = df[df["side"].astype(str).str.lower() == "sell"].copy()
+    if len(df) == 0 or "hold_days" not in df.columns:
         return pd.DataFrame(columns=cols)
     hd = pd.to_numeric(df["hold_days"], errors="coerce").fillna(0)
     pnl = pd.to_numeric(df.get("pnl", pd.Series(0.0, index=df.index)), errors="coerce").fillna(0.0)

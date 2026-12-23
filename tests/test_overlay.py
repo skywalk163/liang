@@ -106,6 +106,24 @@ def test_hold_period_distribution():
     assert OV.hold_period_distribution(pd.DataFrame(columns=["hold_days", "pnl"])).empty
 
 
+def test_hold_period_distribution_excludes_buys():
+    trades = pd.DataFrame({
+        "side": ["buy", "buy", "sell", "sell", "sell"],
+        "hold_days": [0, 0, 1, 3, 25],
+        "pnl": [np.nan, np.nan, 10.0, -5.0, 30.0],
+    })
+    tab = OV.hold_period_distribution(trades)
+    assert list(tab["trades"]) == [1, 1, 0, 1]
+    assert tab["trades"].sum() == 3
+    assert tab["pct"].sum() == pytest.approx(1.0)
+    assert tab.loc[tab["bucket"] == "1日", "pnl"].iloc[0] == pytest.approx(10.0)
+    assert tab.loc[tab["bucket"] == "2-5日", "pnl"].iloc[0] == pytest.approx(-5.0)
+    assert tab.loc[tab["bucket"] == "20日以上", "pnl_share"].iloc[0] == pytest.approx(30.0 / 35.0)
+    # 仅买入 → 空表
+    only_buy = pd.DataFrame({"side": ["buy", "buy"], "hold_days": [0, 0], "pnl": [np.nan, np.nan]})
+    assert OV.hold_period_distribution(only_buy).empty
+
+
 def test_stress_test_windows_and_report(tmp_path):
     cfg = _cfg(tmp_path)
     daily = _daily()
