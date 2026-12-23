@@ -25,6 +25,8 @@ def test_subcommand_help_and_unknown():
     for cmd in (["data", "sync", "--help"], ["backtest", "--help"], ["auto", "daily", "--help"], ["research", "run", "--help"]):
         r = run_cli(*cmd)
         assert r.returncode == 0, r.stderr
+    r = run_cli("data", "sync", "--help")
+    assert "--core-only" in r.stdout and "--no-adj" in r.stdout
     r = run_cli("no-such-cmd")
     assert r.returncode != 0
 

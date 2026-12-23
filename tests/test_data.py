@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from liang.config import load_config  # noqa: E402
-from liang.data import sources, store  # noqa: E402
+from liang.data import sources, store, sync  # noqa: E402
 
 
 @pytest.fixture()
@@ -17,6 +17,21 @@ def cfg(tmp_path):
     c = load_config()
     c["_root"] = str(tmp_path)
     return c
+
+
+def test_filter_core_stock_list():
+    sl = pd.DataFrame({"code": ["600000", "000001", "300750", "688001"], "name": ["浦发", "平安", "宁德", "科创"]})
+    cons = pd.DataFrame({"index_code": ["000300", "000300", "000905"], "code": ["600000", "000001", "300750"]})
+    out = sync.filter_core_stock_list(sl, cons)
+    assert list(out["code"]) == ["600000", "000001", "300750"]
+    assert list(out["name"]) == ["浦发", "平安", "宁德"]
+    # 成分中缺名称：补 code 作 name；带后缀/补零归一
+    cons2 = pd.DataFrame({"code": ["sh600000", "1", "830000"]})
+    out2 = sync.filter_core_stock_list(pd.DataFrame({"code": ["600000"], "name": ["浦发"]}), cons2)
+    assert set(out2["code"]) == {"600000", "000001", "830000"}
+    assert out2.loc[out2["code"] == "000001", "name"].iloc[0] == "000001"
+    # 空成分 -> 空表
+    assert sync.filter_core_stock_list(sl, pd.DataFrame(columns=["code"])).empty
 
 
 def test_normalize_code_and_schema():

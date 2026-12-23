@@ -59,6 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--start", default=None)
     s.add_argument("--end", default=None)
     s.add_argument("--limit", type=int, default=0, help="只同步前 N 只股票（0=全部；调试/限流用）")
+    s.add_argument("--core-only", dest="core_only", action="store_true",
+                   help="仅同步指数核心池（沪深300 + 中证500 成分；需联网获取真实成分）")
+    s.add_argument("--no-adj", dest="no_adj", action="store_true", help="不抓复权因子（默认抓 adj_factor）")
     s.add_argument("--incremental", action="store_true", default=True)
     s.add_argument("--with-aux", action="store_true", default=True)
     s.add_argument("--no-aux", dest="with_aux", action="store_false")

@@ -39,6 +39,31 @@ def sync_stock_list(cfg: dict, offline: bool = False, limit: int = 0) -> pd.Data
     return (df.head(limit) if limit else df).reset_index(drop=True)
 
 
+def filter_core_stock_list(stock_list: pd.DataFrame, constituents: pd.DataFrame) -> pd.DataFrame:
+    """按指数成分（沪深300+中证500）过滤股票列表；成分中缺失名称的代码以 code 补 name。"""
+    def _z(c):
+        try:
+            return store.normalize_code(c)
+        except Exception:
+            return str(c).zfill(6)
+
+    cons = pd.DataFrame(constituents)
+    if len(cons) == 0 or "code" not in cons.columns:
+        return stock_list.iloc[0:0].copy().reset_index(drop=True)
+    core = set(cons["code"].map(_z))
+    sl = pd.DataFrame(stock_list).copy()
+    if len(sl) == 0:
+        sl = pd.DataFrame({"code": sorted(core), "name": sorted(core)})
+    sl["code"] = sl["code"].map(_z)
+    if "name" not in sl.columns:
+        sl["name"] = sl["code"]
+    out = sl[sl["code"].isin(core)].drop_duplicates("code", keep="first").reset_index(drop=True)
+    missing = sorted(core - set(out["code"]))
+    if missing:
+        out = pd.concat([out, pd.DataFrame({"code": missing, "name": missing})], ignore_index=True)
+    return out.drop_duplicates("code", keep="first").reset_index(drop=True)
+
+
 def _fetch_one(code: str, name: str, start: str, end: str, with_adj: bool) -> tuple[str, pd.DataFrame | None, str]:
     try:
         df = sources.fetch_daily(code, start, end, with_adj=with_adj)
@@ -56,6 +81,7 @@ def cmd_data_sync(args) -> int:
     limit = int(getattr(args, "limit", 0) or 0)
     with_aux = bool(getattr(args, "with_aux", True))
     do_quality = bool(getattr(args, "quality", True))
+    core_only = bool(getattr(args, "core_only", False))
 
     has_local = store.has_daily(cfg)
     if offline and not has_local:
@@ -68,12 +94,30 @@ def cmd_data_sync(args) -> int:
         print(f"[liang] offline：使用本地已有日线（最新 {store.latest_date(cfg)}）")
 
     if not offline:
-        stock_list = sync_stock_list(cfg, offline=False, limit=limit)
+        if core_only:
+            cons = auxdata.sync_constituents(cfg, offline=False, force=True)
+            meta = store.read_aux(cfg, "index_constituents_meta")
+            src = "unknown"
+            try:
+                if meta is not None and len(meta) and "source" in meta.columns:
+                    src = str(meta["source"].iloc[0])
+            except Exception:  # noqa: BLE001
+                pass
+            if src != "akshare":
+                print(f"[liang] --core-only：未能获取真实指数成分（source={src}），中止同步")
+                return 2
+            stock_list = sync_stock_list(cfg, offline=False, limit=0)
+            stock_list = filter_core_stock_list(stock_list, cons)
+            if limit and limit > 0:
+                stock_list = stock_list.head(limit).reset_index(drop=True)
+            print(f"[liang] --core-only：核心池成分 {len(stock_list)} 只，本次同步 {len(stock_list)} 只")
+        else:
+            stock_list = sync_stock_list(cfg, offline=False, limit=limit)
         start = getattr(args, "start", None) or ("2016-01-01" if not has_local else None)
         end = getattr(args, "end", None) or _today()
         if not has_local:
             start = start or "2016-01-01"
-        with_adj = limit > 0 and limit <= 50
+        with_adj = not bool(getattr(args, "no_adj", False))
         workers = int((cfg.get("research") or {}).get("cpu_threads", 4) or 4)
         ok = fail = skipped = 0
         buf: list[pd.DataFrame] = []
