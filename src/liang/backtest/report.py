@@ -131,6 +131,12 @@ def build_report(result, title: str = "回测报告", strategy: str = "s1", extr
     mon = m.get("monthly") or {}
     mon_rows = [[str(k)[:7], _pct(v)] for k, v in list(mon.items())[-24:]]
 
+    # 分年度表现
+    yr_rows = []
+    for r in (m.get("yearly") or []):
+        yr_rows.append([str(r.get("year", "")), str(r.get("days", "")), _pct(r.get("strategy_return")),
+                        _pct(r.get("benchmark_return")), _pct(r.get("excess")), _pct(r.get("max_drawdown"))])
+
     extra_html = ""
     if extras:
         for name, rows in extras.items():
@@ -168,6 +174,7 @@ def build_report(result, title: str = "回测报告", strategy: str = "s1", extr
   <div class="card"><h2>核心池 vs 补充池</h2>{_table(["池", "快照数", "持仓记录", "平均只数", "平均合计权重", "最大单票权重"], pool_rows)}</div>
 
   <div class="card"><h2>月度收益（近 24 月）</h2>{_table(["月份", "收益"], mon_rows or [["-", "-"]])}</div>
+  <div class="card"><h2>分年度表现</h2>{_table(["年份", "交易日", "策略收益", "基准收益", "超额", "最大回撤"], yr_rows or [["-", "-", "-", "-", "-", "-"]])}</div>
   {extra_html}
   <div class="note">本报告由 liang（梁）自动生成，仅用于本地虚拟资金研究与复盘，不构成任何投资建议。</div>
 </div>

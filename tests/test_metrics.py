@@ -36,6 +36,22 @@ def test_monthly_returns():
     assert m.iloc[2] == pytest.approx(-0.10)
 
 
+def test_yearly_returns_and_report_section():
+    idx = pd.to_datetime(["2023-12-29", "2024-06-28", "2024-09-30", "2024-12-31", "2025-06-30", "2025-09-30", "2025-12-31"])
+    eq = pd.DataFrame({"date": idx, "equity": [100.0, 110.0, 130.0, 120.0, 118.0, 140.0, 132.0],
+                       "benchmark_nav": [1.0, 1.05, 1.08, 1.10, 1.05, 1.15, 1.20]})
+    yr = metrics.yearly_returns(eq, initial_cash=100.0)
+    assert list(yr["year"]) == [2023, 2024, 2025]
+    assert yr.loc[yr["year"] == 2023, "strategy_return"].iloc[0] == pytest.approx(0.0)
+    assert yr.loc[yr["year"] == 2024, "strategy_return"].iloc[0] == pytest.approx(0.20)
+    assert yr.loc[yr["year"] == 2025, "strategy_return"].iloc[0] == pytest.approx(0.10)
+    assert yr.loc[yr["year"] == 2024, "benchmark_return"].iloc[0] == pytest.approx(0.10)
+    assert yr.loc[yr["year"] == 2025, "excess"].iloc[0] == pytest.approx(0.10 - (1.20 / 1.10 - 1.0))
+    assert yr.loc[yr["year"] == 2024, "max_drawdown"].iloc[0] == pytest.approx(1.0 - 120.0 / 130.0)
+    assert yr.loc[yr["year"] == 2025, "max_drawdown"].iloc[0] == pytest.approx(1.0 - 132.0 / 140.0)
+    assert metrics.yearly_returns(pd.DataFrame(columns=["date", "equity"])).empty
+
+
 def test_ic_and_ranking():
     f = pd.Series([5, 4, 3, 2, 1], index=list("abcde"), dtype=float)
     r = pd.Series([0.05, 0.04, 0.03, 0.02, 0.01], index=list("abcde"))
@@ -108,6 +124,7 @@ def test_summary_metrics_and_report(small_result, tmp_path):
     assert "持有期分布" in html and "short" in html and "核心池 vs 补充池" in html
     assert "纯虚拟资金" in html and "20日动量 IC 均值" in html
     assert "月度收益" in html
+    assert "分年度" in html and "分年度表现" in html
 
 
 def test_report_default_path_uses_outputs(small_result, tmp_path):
