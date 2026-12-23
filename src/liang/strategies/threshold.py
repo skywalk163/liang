@@ -14,6 +14,7 @@ import pandas as pd
 
 from .filters import (CooldownFilter, FilterChain, PersistenceFilter,
                       ThresholdFilter)
+from ..regime.gate import RegimeGate
 
 
 def _effective_filter_cfg(cfg: dict) -> dict:
@@ -69,10 +70,39 @@ def _incremental_spec(filter_chain: FilterChain):
 
 
 def make_threshold_trigger_fn(cfg: dict, daily: pd.DataFrame, score_fn: Callable,
-                              filter_chain: FilterChain | None = None) -> Callable[[pd.Timestamp], pd.DataFrame]:
-    """构造事件触发器：trigger_fn(d) -> DataFrame[code, side, score]（仅当日触发）。"""
+                              filter_chain: FilterChain | None = None,
+                              gate: RegimeGate | None = None,
+                              regime_df: pd.DataFrame | None = None,
+                              strategy_type: str | None = None,
+                              strategy_id: str | None = None,
+                              signal_source: str | None = None) -> Callable[[pd.Timestamp], pd.DataFrame]:
+    """构造事件触发器：trigger_fn(d) -> DataFrame[code, side, score]（仅当日触发）。
+
+    可选 regime 硬门控（默认 gate=None 时完全保持旧行为）：
+    - 显式传入 `gate=RegimeGate(...)`，或
+    - 在 cfg 的 `signal_engine.regime_gate` / 顶层 `regime_gate` 中启用并提供
+      `regime_df`。
+    被硬门控拒绝的触发事件不会进入返回结果（也不会改变持仓状态机）。
+    """
     if daily is None or len(daily) == 0:
         raise ValueError("daily 不能为空")
+    if gate is None:
+        se_cfg = (cfg or {}).get("signal_engine", {}) or {}
+        gate_cfg = se_cfg.get("regime_gate") or (cfg or {}).get("regime_gate")
+        if isinstance(gate_cfg, dict) and bool(gate_cfg.get("enabled", True)) and regime_df is not None:
+            gate = RegimeGate(gate_cfg, regime_df=regime_df)
+    if gate is not None and regime_df is None:
+        regime_df = getattr(gate, "regime_df", None)
+
+    def _gate_allows(ts: pd.Timestamp, code: str, side: str, val: float) -> bool:
+        if gate is None:
+            return True
+        dec = gate.check_event(
+            ts, code, side, val, regime_df=regime_df,
+            strategy_type=strategy_type, strategy_id=strategy_id,
+            signal_source=signal_source,
+        )
+        return bool(dec.get("allowed", False))
     dts = pd.to_datetime(daily["date"]).dt.normalize()
     all_dates = sorted(dts.unique())
     max_new, min_score, cooldown_days = _trigger_params(cfg)
@@ -100,10 +130,19 @@ def make_threshold_trigger_fn(cfg: dict, daily: pd.DataFrame, score_fn: Callable
     def _empty_result() -> pd.DataFrame:
         return pd.DataFrame(columns=["code", "side", "score"])
 
-    def _finalize(rows: list[dict]) -> pd.DataFrame:
+    def _finalize(rows: list[dict], ts: pd.Timestamp | None = None) -> pd.DataFrame:
         if not rows:
             return _empty_result()
         ev = pd.DataFrame(rows)
+        if gate is not None:
+            if ts is None:
+                return _empty_result()
+            ev = gate.filter_events(
+                ts, ev, regime_df=regime_df, strategy_type=strategy_type,
+                strategy_id=strategy_id, signal_source=signal_source,
+            )
+            if ev is None or len(ev) == 0:
+                return _empty_result()
         ev = ev[ev["side"].isin(["buy", "sell"])]
         if len(ev) == 0:
             return _empty_result()
@@ -136,22 +175,30 @@ def make_threshold_trigger_fn(cfg: dict, daily: pd.DataFrame, score_fn: Callable
                     if p_days > 1:
                         streak[code] = streak.get(code, 0) + 1 if val >= enter else 0
                         if streak[code] >= p_days:
-                            holding[code] = True
-                            streak[code] = 0
-                            rows.append({"code": code, "side": "buy", "score": float(val)})
+                            if _gate_allows(ts, code, "buy", float(val)):
+                                holding[code] = True
+                                streak[code] = 0
+                                rows.append({"code": code, "side": "buy", "score": float(val)})
+                            else:
+                                streak[code] = 0
                     elif val >= enter:
-                        holding[code] = True
-                        rows.append({"code": code, "side": "buy", "score": float(val)})
+                        if _gate_allows(ts, code, "buy", float(val)):
+                            holding[code] = True
+                            rows.append({"code": code, "side": "buy", "score": float(val)})
                 else:
                     if p_days > 1:
                         streak[code] = streak.get(code, 0) + 1 if val <= exit_ else 0
                         if streak[code] >= p_days:
-                            holding[code] = False
-                            streak[code] = 0
-                            rows.append({"code": code, "side": "sell", "score": float(val)})
+                            if _gate_allows(ts, code, "sell", float(val)):
+                                holding[code] = False
+                                streak[code] = 0
+                                rows.append({"code": code, "side": "sell", "score": float(val)})
+                            else:
+                                streak[code] = 0
                     elif val <= exit_:
-                        holding[code] = False
-                        rows.append({"code": code, "side": "sell", "score": float(val)})
+                        if _gate_allows(ts, code, "sell", float(val)):
+                            holding[code] = False
+                            rows.append({"code": code, "side": "sell", "score": float(val)})
             if rows and cd_days > 0:
                 kept: list[dict] = []
                 for r in rows:
@@ -187,7 +234,7 @@ def make_threshold_trigger_fn(cfg: dict, daily: pd.DataFrame, score_fn: Callable
                     except (TypeError, ValueError):
                         val = 0.0
                     rows.append({"code": c, "side": s, "score": val})
-        result_cache[ts] = _finalize(rows)
+        result_cache[ts] = _finalize(rows, ts)
 
     def trigger_fn(d) -> pd.DataFrame:
         nonlocal processed_until
@@ -210,6 +257,7 @@ def make_threshold_trigger_fn(cfg: dict, daily: pd.DataFrame, score_fn: Callable
 
     trigger_fn.filter_chain = filter_chain  # type: ignore[attr-defined]
     trigger_fn.max_new_per_day = max_new  # type: ignore[attr-defined]
+    trigger_fn.gate = gate  # type: ignore[attr-defined]
     return trigger_fn
 
 

@@ -388,6 +388,20 @@ for _cls in (NewsSentimentProvider, SatelliteImageryProvider, LogisticsProvider)
     if _cls.name not in REGISTRY:
         REGISTRY.register(_cls())
 
+# 本地情绪提供方（T-1231）：导入时自动注册到全局 REGISTRY，保持既有接口不变
+try:
+    from .sentiment import LocalSentimentProvider  # noqa: F401,E402
+except Exception:  # pragma: no cover - 防止循环导入时阻塞基础模块
+    pass
+
+
+def __getattr__(name: str):
+    if name == "LocalSentimentProvider":
+        from .sentiment import LocalSentimentProvider as _cls
+        return _cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "ALT_COLS",
     "AlternativeDataProvider",
@@ -401,4 +415,5 @@ __all__ = [
     "NewsSentimentProvider",
     "SatelliteImageryProvider",
     "LogisticsProvider",
+    "LocalSentimentProvider",
 ]
