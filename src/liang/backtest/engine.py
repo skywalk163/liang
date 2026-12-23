@@ -191,7 +191,7 @@ class BacktestEngine:
             initial_cash: float | None = None, strategy_id: str = "s1", rebalance_days: int | None = None,
             enable_core: bool = True, enable_swing: bool = True, enable_short: bool | None = None,
             core_total: float | None = None, swing_total: float | None = None, risk_overlay: bool = True,
-            max_days: int | None = None) -> BacktestResult:
+            max_days: int | None = None, trigger_fn=None) -> BacktestResult:
         b = self.b
         cash = float(initial_cash if initial_cash is not None else b.get("initial_cash", 80000))
         init_cash = cash
@@ -219,6 +219,17 @@ class BacktestEngine:
             swing_total = 0.0
             if enable_core:
                 core_total = max(core_total, 0.9)
+
+        # 阈值触发/事件驱动模式：可显式传入 trigger_fn，或在配置 signal_engine.mode=threshold_event 时自动构造
+        threshold_mode = trigger_fn is not None
+        se_cfg = self.cfg.get("signal_engine", {}) or {}
+        if trigger_fn is None and score_fn is not None:
+            if str(se_cfg.get("mode", "") or "").lower() == "threshold_event":
+                from ..strategies.threshold import make_threshold_trigger_fn
+                trigger_fn = make_threshold_trigger_fn(self.cfg, self.daily, score_fn)
+                threshold_mode = True
+        th_cfg = se_cfg.get("threshold", {}) or {}
+        max_new_per_day = int(se_cfg.get("max_new_per_day", th_cfg.get("max_new_per_day", 0)) or 0)
 
         s = self.date_idx[self._norm_date(start)] if start else 0
         e = self.date_idx[self._norm_date(end)] if end else len(self.dates) - 1
@@ -330,6 +341,14 @@ class BacktestEngine:
                         budget = min(t.weight, w_cap) * equity_open
                         if is_ext:
                             budget = min(budget, max(0.0, ext_max_total * equity_open - ext_value))
+                        if threshold_mode:
+                            # 阈值模式为 swing 仓设置总仓位上限
+                            swing_val = 0.0
+                            for _c, _p in positions.items():
+                                if _p.holding_type == "swing":
+                                    _op = self._open_price(d, _c)
+                                    swing_val += _p.shares * (_op if _op else _p.last_price)
+                            budget = min(budget, max(0.0, swing_total * equity_open - swing_val))
                     if budget <= 0:
                         continue
                     px = cost_mod.fill_price(float(r["open"]), "buy", self.costs)
@@ -432,7 +451,52 @@ class BacktestEngine:
             # ============ 收盘后：生成次日信号 ============
             is_rebal = (i - s) % max(rebal, 1) == 0
             is_core_rebal = (i - s) % max(core_hold, 1) == 0
-            if is_rebal and (score_fn is not None or targets_fn is not None):
+            if threshold_mode:
+                ev = trigger_fn(d)
+                new_sells: list[dict] = []
+                new_buys: list[Target] = []
+                if ev is not None and len(ev):
+                    ev = ev.copy()
+                    ev["code"] = ev["code"].astype(str).str.zfill(6)
+                    ev["side"] = ev["side"].astype(str).str.lower()
+                    if "score" not in ev.columns:
+                        ev["score"] = 0.0
+                    ev["score"] = pd.to_numeric(ev["score"], errors="coerce").fillna(0.0)
+                    pending_sell_codes = {o["code"] for o in pending_sells}
+                    for _, r in ev[ev["side"] == "sell"].iterrows():
+                        c = str(r["code"])
+                        if c in positions and c not in pending_sell_codes:
+                            new_sells.append({"code": c, "reason": "threshold_exit", "shares": None})
+                            pending_sell_codes.add(c)
+                    uni = self._universe(d)
+                    buy_ev = ev[ev["side"] == "buy"].sort_values(["score", "code"], ascending=[False, True])
+                    pending_buy_codes = {t.code for t in pending_buys}
+                    n_new = 0
+                    for _, r in buy_ev.iterrows():
+                        if max_new_per_day > 0 and n_new >= max_new_per_day:
+                            break
+                        c = str(r["code"])
+                        if c in positions or c in sold_codes or c in pending_sell_codes or c in pending_buy_codes:
+                            continue
+                        if len(uni) and c not in uni.index:
+                            continue
+                        w = float(min(max_weight, swing_total)) if swing_total > 0 else 0.0
+                        if w <= 0:
+                            continue
+                        new_buys.append(Target(code=c, weight=w, holding_type="swing",
+                                               strategy_id=strategy_id, score=float(r["score"])))
+                        pending_buy_codes.add(c)
+                        n_new += 1
+                pending_sells = [o for o in pending_sells if o["code"] in positions]
+                pending_sells = self._merge_sells(pending_sells, new_sells)
+                sell_codes = {o["code"] for o in pending_sells}
+                pending_buys = [t for t in pending_buys if t.code not in sell_codes and t.code not in positions]
+                have_buy = {t.code for t in pending_buys}
+                for t in new_buys:
+                    if t.code not in have_buy:
+                        pending_buys.append(t)
+                        have_buy.add(t.code)
+            elif is_rebal and (score_fn is not None or targets_fn is not None):
                 if targets_fn is not None:
                     targets = targets_fn(d, {"positions": positions, "equity": equity, "cash": cash, "day": i})
                     wanted = {t.code for t in targets}
@@ -512,7 +576,7 @@ class BacktestEngine:
                     pending_buys = [t for t in pending_buys if t.code not in sell_codes]
 
             # 调仓日记录持仓快照
-            if is_rebal and positions:
+            if (is_rebal or threshold_mode) and positions:
                 for c, p in positions.items():
                     val = p.shares * p.last_price
                     hold_rows.append({"date": d, "code": c, "weight": val / equity if equity > 0 else 0.0,
