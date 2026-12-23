@@ -35,7 +35,7 @@ from liang.strategies import registry as RG  # noqa: E402
 QUEUE_COLS = ["candidate_id", "created_at", "week", "hypothesis", "factors", "applicable_regime",
               "invalidation_rule", "metric_target", "status", "ins_ic", "oos_ic", "oos_icir", "monotonic",
               "turnover", "excess_annual", "max_drawdown", "corr_online", "score", "verdict", "reason",
-              "reviewed_at", "promoted_at"]
+              "reviewed_at", "promoted_at", "signal_mode", "filter_params"]
 REQUIRED_PREREG = ["hypothesis", "factors", "applicable_regime", "invalidation_rule", "metric_target"]
 DEFAULT_THRESHOLDS = {"min_oos_ic": 0.01, "min_excess": 0.02, "min_icir": 0.0, "max_drawdown": 0.25,
                       "max_corr": 0.7}
@@ -48,7 +48,8 @@ FACTOR_POOL = ["rev_20", "mom_60", "mom_120", "vol_20", "turnover_mean_20", "tur
 def research_params(cfg: dict) -> dict:
     p = {"daily_time_limit_min": 120, "cpu_threads": 4, "max_new_candidates_per_week": 5,
          "max_promotions_per_month": 2, "prerequisite_required": True,
-         "experiment_log": "docs/实验记录.md"}
+         "experiment_log": "docs/实验记录.md",
+         "enable_threshold_candidates": False, "threshold_prob": 0.25}
     if cfg:
         r = cfg.get("research", {}) or {}
         for k in p:
@@ -150,7 +151,17 @@ class ResearchQueue:
             factors VARCHAR, applicable_regime VARCHAR, invalidation_rule VARCHAR, metric_target VARCHAR,
             status VARCHAR, ins_ic DOUBLE, oos_ic DOUBLE, oos_icir DOUBLE, monotonic DOUBLE,
             turnover DOUBLE, excess_annual DOUBLE, max_drawdown DOUBLE, corr_online DOUBLE,
-            score DOUBLE, verdict VARCHAR, reason VARCHAR, reviewed_at VARCHAR, promoted_at VARCHAR)''')
+            score DOUBLE, verdict VARCHAR, reason VARCHAR, reviewed_at VARCHAR, promoted_at VARCHAR,
+            signal_mode VARCHAR, filter_params VARCHAR)''')
+
+        # 兼容旧库：补 signal_mode / filter_params 列
+        try:
+            existing = {r[1] for r in self.con.execute("PRAGMA table_info('research_queue')").fetchall()}
+            for col in ("signal_mode", "filter_params"):
+                if col not in existing:
+                    self.con.execute(f"ALTER TABLE research_queue ADD COLUMN {col} VARCHAR")
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         # 连接由进程内缓存持有，这里不真正关闭（见模块注释）；保留接口兼容。
@@ -176,6 +187,9 @@ class ResearchQueue:
         for k in ("hypothesis", "factors", "applicable_regime", "invalidation_rule", "metric_target"):
             v = cand.get(k)
             rec[k] = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+        rec["signal_mode"] = str(cand.get("signal_mode") or "rebalance")
+        fp = cand.get("filter_params")
+        rec["filter_params"] = json.dumps(fp, ensure_ascii=False, sort_keys=True) if isinstance(fp, (dict, list)) else (fp or None)
         self.con.execute(f"INSERT INTO research_queue ({','.join(QUEUE_COLS)}) VALUES ({','.join(['?'] * len(QUEUE_COLS))})",
                          [rec[c] for c in QUEUE_COLS])
         return self.get(cid)
@@ -191,6 +205,8 @@ class ResearchQueue:
         for k, v in fields.items():
             if k not in QUEUE_COLS or k == "candidate_id":
                 raise ValueError(f"不可更新字段：{k}")
+            if k == "filter_params" and isinstance(v, (dict, list)):
+                v = json.dumps(v, ensure_ascii=False, sort_keys=True)
             sets.append(f"{k} = ?")
             vals.append(v)
         self.con.execute(f"UPDATE research_queue SET {', '.join(sets)} WHERE candidate_id = ?", vals + [str(cid)])
@@ -225,12 +241,52 @@ def today_ym(now=None) -> str:
     return ts.strftime("%Y-%m")
 
 
+def _threshold_filter_params(rng) -> dict:
+    """生成一组可 JSON 序列化的滤波+阈值触发参数。"""
+    enter = round(float(rng.uniform(0.35, 0.85)), 2)
+    exit_ = round(float(rng.uniform(-0.2, min(0.25, enter - 0.1))), 2)
+    return {
+        "enter": enter,
+        "exit": exit_,
+        "persistence_days": int(rng.choice([1, 1, 2])),
+        "cooldown_days": int(rng.choice([0, 1, 2, 3])),
+        "max_new_per_day": int(rng.integers(2, 6)),
+    }
+
+
 def generate_candidates(n: int = 5, seed: int | None = None, week: str | None = None,
-                        pool: list[str] | None = None, start_index: int = 0) -> list[dict]:
-    """因子库因子随机线性组合候选（受限随机搜索，非无限枚举）。返回候选 dict 列表（未登记）。"""
+                        pool: list[str] | None = None, start_index: int = 0,
+                        enable_threshold: bool | None = None,
+                        threshold_prob: float | None = None,
+                        cfg: dict | None = None,
+                        enable_threshold_candidates: bool | None = None) -> list[dict]:
+    """因子库因子随机线性组合候选（受限随机搜索，非无限枚举）。返回候选 dict 列表（未登记）。
+
+    可通过 cfg research.enable_threshold_candidates / research.threshold_prob，或参数
+    enable_threshold / threshold_prob 开启一部分「滤波 + 阈值触发」候选（signal_mode=threshold_event）。
+    默认关闭阈值候选，保持旧行为为主。
+    """
     wk = week or week_tag()
     rng = np.random.default_rng(int(seed) if seed is not None else (abs(hash(wk)) % (2**31)))
     pool = list(pool or FACTOR_POOL)
+    research_cfg = (cfg or {}).get("research", {}) or {}
+    flag = enable_threshold if enable_threshold is not None else enable_threshold_candidates
+    if flag is None:
+        if "enable_threshold_candidates" in research_cfg:
+            flag = bool(research_cfg.get("enable_threshold_candidates"))
+        elif threshold_prob is not None:
+            flag = float(threshold_prob) > 0
+        elif "threshold_prob" in research_cfg:
+            flag = float(research_cfg.get("threshold_prob") or 0) > 0
+        else:
+            flag = False
+    if threshold_prob is not None:
+        prob = float(threshold_prob)
+    else:
+        prob = float(research_cfg.get("threshold_prob", 0.25))
+    if not flag:
+        prob = 0.0
+    prob = float(max(0.0, min(1.0, prob)))
     out = []
     n = int(max(0, n))
     for i in range(n):
@@ -239,14 +295,31 @@ def generate_candidates(n: int = 5, seed: int | None = None, week: str | None = 
         wts = [float(round(float(s) * float(u), 2)) for s, u in zip(rng.choice([-1.0, 1.0], size=k), rng.uniform(0.5, 1.0, size=k))]
         expr = " + ".join(f"{w:+.2f}*{nm}" for w, nm in zip(wts, names))
         cid = f"cand_{wk}_{start_index + i + 1:02d}"
-        out.append({
+        is_th = prob > 0 and float(rng.random()) < prob
+        cand = {
             "candidate_id": cid, "week": wk,
             "factors": {"names": names, "weights": wts, "expr": expr},
             "hypothesis": f"因子组合 {expr} 在样本外具有正 RankIC 与成本后超额",
             "applicable_regime": "all",
             "invalidation_rule": "滚动60日超额<0 或 IC 连续2期为负 或 回撤超限",
             "metric_target": "oos_ic>=0.01 且 样本外年化超额>=2% 且 最大回撤<=25%",
-        })
+            "signal_mode": "rebalance",
+            "filter_params": {},
+        }
+        if is_th:
+            fp = _threshold_filter_params(rng)
+            cand["signal_mode"] = "threshold_event"
+            cand["filter_params"] = fp
+            cand["hypothesis"] = (
+                f"因子组合 {expr} 经滤波+阈值触发（enter={fp['enter']} exit={fp['exit']} "
+                f"persistence_days={fp['persistence_days']} cooldown_days={fp['cooldown_days']} "
+                f"max_new_per_day={fp['max_new_per_day']}）：仅在分数上穿 enter 时触发 swing 买入、"
+                f"下穿 exit 时退出，以更高触发频率捕捉短周期价差并控制换手"
+            )
+            cand["invalidation_rule"] = (
+                f"阈值触发后滚动60日超额<0 或 IC 连续2期为负 或 回撤超限（enter={fp['enter']}, exit={fp['exit']}）"
+            )
+        out.append(cand)
     return out
 
 
@@ -420,8 +493,22 @@ def append_experiment_log(cfg: dict, rows: list[dict]) -> Path | None:
         def _num(v, n=4):
             v = _f(v)
             return f"{v:.{n}f}" if v is not None else "—"
+        params_txt = str(r.get("factors", ""))
+        sm = r.get("signal_mode")
+        fp = r.get("filter_params")
+        if sm:
+            params_txt += f" | signal_mode={sm}"
+        if fp:
+            if isinstance(fp, str):
+                fp_txt = fp
+            else:
+                try:
+                    fp_txt = json.dumps(fp, ensure_ascii=False, sort_keys=True)
+                except Exception:  # noqa: BLE001
+                    fp_txt = str(fp)
+            params_txt += f" filter_params={fp_txt}"
         lines.append(f"| {r.get('date', datetime.now().strftime('%Y-%m-%d'))} | {r.get('candidate_id', '')} | "
-                     f"{str(r.get('hypothesis', '')).replace('|', '/')} | {str(r.get('factors', ''))[:80].replace('|', '/')} | "
+                     f"{str(r.get('hypothesis', '')).replace('|', '/')} | {params_txt[:240].replace('|', '/')} | "
                      f"{_num(r.get('ins_ic'))} | {_num(r.get('oos_ic'))} | {_pct(r.get('excess_annual'))} | "
                      f"{_pct(r.get('max_drawdown'))} | {r.get('verdict', '')} | {r.get('promoted', '')} |")
     with lp.open("a", encoding="utf-8") as fh:
@@ -501,10 +588,12 @@ def _run_weekly_inner(cfg, daily, offline, dry_run, thresholds, q, registry, t0,
         result["stopped_reason"] = f"每周新候选上限 {p['max_new_candidates_per_week']} 已达（本周已登记 {week_used}）"
         return result
     cands = generate_candidates(n_gen, seed=seed, week=wk,
-                                start_index=week_used)
+                                start_index=week_used, cfg=cfg)
     if dry_run:
         result["n_candidates"] = len(cands)
         result["results"] = pd.DataFrame([{"candidate_id": c["candidate_id"], "expr": c["factors"]["expr"],
+                                           "signal_mode": c.get("signal_mode", "rebalance"),
+                                           "filter_params": c.get("filter_params") or {},
                                            "verdict": "dry-run", "status": "planned"} for c in cands])
         return result
     d = _daily_for_research(cfg, daily, offline)
@@ -536,7 +625,8 @@ def _run_weekly_inner(cfg, daily, offline, dry_run, thresholds, q, registry, t0,
             n_dates = sw.index.nunique()
             oos_start = sw.index[int(n_dates * 0.6)] if n_dates > 10 else sw.index[0]
             try:
-                res, _ = B.run_backtest(cfg, d, score_fn, strategy_id=cid,
+                run_cfg = _backtest_cfg_for_candidate(cfg, c)
+                res, _ = B.run_backtest(run_cfg, d, score_fn, strategy_id=cid,
                                         start=pd.Timestamp(oos_start).strftime("%Y-%m-%d"),
                                         end=pd.Timestamp(sw.index[-1]).strftime("%Y-%m-%d"),
                                         benchmark=bench, report=False)
@@ -557,7 +647,9 @@ def _run_weekly_inner(cfg, daily, offline, dry_run, thresholds, q, registry, t0,
                        max_drawdown=m["max_drawdown"], corr_online=m["corr_online"], score=score,
                        verdict=verdict, reason=reason, reviewed_at=datetime.now().isoformat(timespec="seconds"))
         rows.append({"candidate_id": cid, "expr": c["factors"]["expr"], "hypothesis": c["hypothesis"],
-                     "factors": c["factors"]["expr"], "ins_ic": m["ins_ic"], "oos_ic": m["oos_ic"],
+                     "factors": c["factors"]["expr"], "signal_mode": c.get("signal_mode", "rebalance"),
+                     "filter_params": c.get("filter_params") or {},
+                     "ins_ic": m["ins_ic"], "oos_ic": m["oos_ic"],
                      "oos_icir": m["oos_icir"], "monotonic": m["monotonic"], "turnover": m["turnover"],
                      "excess_annual": m["excess_annual"], "max_drawdown": m["max_drawdown"],
                      "corr_online": m["corr_online"], "score": score, "verdict": verdict, "reason": reason,
@@ -567,6 +659,26 @@ def _run_weekly_inner(cfg, daily, offline, dry_run, thresholds, q, registry, t0,
     result["results"] = pd.DataFrame(rows)
     result["log_path"] = str(logp) if logp else None
     return result
+
+
+def _backtest_cfg_for_candidate(cfg: dict, cand: dict) -> dict:
+    """为 threshold_event 候选注入 signal_engine 配置（其余候选保持原 cfg）。"""
+    if str(cand.get("signal_mode", "rebalance")) != "threshold_event":
+        return cfg
+    fp = dict(cand.get("filter_params") or {})
+    filter_cfg = {}
+    for k in ("enter", "exit", "cooldown_days"):
+        if k in fp:
+            filter_cfg[k] = fp[k]
+    p_days = fp.get("persistence_days", fp.get("persistence", 1))
+    filter_cfg["persistence_days"] = int(p_days or 1)
+    run_cfg = dict(cfg)
+    se = {"mode": "threshold_event", "filter": filter_cfg,
+          "max_new_per_day": int(fp.get("max_new_per_day", 0) or 0)}
+    if "min_score" in fp:
+        se["threshold"] = {"min_score": fp["min_score"]}
+    run_cfg["signal_engine"] = se
+    return run_cfg
 
 
 def _score_fn_from_wide(sw: pd.DataFrame):
