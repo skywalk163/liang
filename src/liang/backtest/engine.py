@@ -13,13 +13,14 @@
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
 from ..config import load_config
-from ..data import auxdata, store
+from ..data import auxdata, pit, store
 from . import costs as cost_mod
 from . import rules
 
@@ -55,6 +56,7 @@ class BacktestResult:
     holdings: pd.DataFrame
     initial_cash: float
     cfg: dict = field(default_factory=dict)
+    pit_meta: dict = field(default_factory=dict)
 
     @property
     def final_equity(self) -> float:
@@ -110,6 +112,17 @@ class BacktestEngine:
         self.pool = pool
         self._pool_cache: dict = {}
         self.universe_fn = universe_fn
+        # PIT 股票池追踪：默认池按每个交易日严格 as-of 查询，不缓成单一最新池
+        self._pit_used: dict[str, str] = {}      # 日期 -> 使用的快照日
+        self._pit_missing_dates: list[str] = []  # 无可用快照（as-of 为空）的日期
+        self._pit_missing_status: dict[str, str] = {}  # status -> warning
+        self._pit_warnings: list[str] = []
+        if universe_fn is not None:
+            self._pit_mode = "universe_fn"
+        elif pool is not None:
+            self._pit_mode = str((getattr(pool, "attrs", {}) or {}).get("pit") or "injected_pool")
+        else:
+            self._pit_mode = "pit_per_date"
         # benchmark: Series indexed Timestamp（收盘价）
         if isinstance(benchmark, pd.DataFrame):
             benchmark = benchmark.set_index("date")["close"]
@@ -134,11 +147,43 @@ class BacktestEngine:
             else:
                 pf = p.iloc[0:0]
         else:
+            # 默认：按交易日严格 PIT as-of（snapshot_date <= d 的最近快照）查询，
+            # 使用引擎自身传入的 daily 计算状态/补充池，禁止回退到最新或未来快照。
             try:
-                pf = auxdata.get_pool_flags(self.cfg, str(d.date()))
-            except Exception:  # noqa: BLE001 离线兜底：全部视为核心池
-                pf = pd.DataFrame({"date": d, "code": sorted(self.daily["code"].unique()),
-                                   "is_core": True, "is_ext": False, "is_paused": False, "is_st": False})
+                q = pit.query_constituents(self.cfg, str(d.date()))
+            except Exception as e:  # noqa: BLE001
+                q = {"status": "error", "codes": [], "snapshot_date": None,
+                     "warning": f"PIT 查询异常：{e}"}
+            pit_ok = q.get("status") == "ok" and bool(q.get("codes"))
+            if pit_ok:
+                self._pit_used[str(d.date())] = str(q.get("snapshot_date") or "")
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        pf = auxdata.compute_pool_flags(self.cfg, str(d.date()), daily=self.daily)
+                except Exception as e:  # noqa: BLE001 异常安全：不回退全市场/最新池
+                    pf = pd.DataFrame(columns=["date", "code", "is_core", "is_ext", "is_st", "is_paused"])
+                    msg = f"{d.date()} PIT 股票池构建异常：{e}"
+                    if msg not in self._pit_warnings:
+                        self._pit_warnings.append(msg)
+            else:
+                # 严格 as-of：无可用快照（含早于首个快照）→ 当日股票池为空并标记告警，
+                # 禁止回退到最新/未来快照，也不把全市场伪装成补充池。
+                pf = pd.DataFrame(columns=["date", "code", "is_core", "is_ext", "is_st", "is_paused"])
+                st = str(q.get("status") or "unavailable")
+                if str(d.date()) not in self._pit_missing_dates:
+                    self._pit_missing_dates.append(str(d.date()))
+                if st not in self._pit_missing_status:
+                    w = str(q.get("warning") or f"PIT 快照不可用（{st}）")
+                    self._pit_missing_status[st] = w
+                    if w not in self._pit_warnings:
+                        self._pit_warnings.append(w)
+            if pf is None or len(pf) == 0:
+                msg = f"{d.date()} PIT 股票池为空（核心/补充池均无可用成员，不做静默补齐）"
+                if msg not in self._pit_warnings:
+                    self._pit_warnings.append(msg)
+                if pf is None:
+                    pf = pd.DataFrame(columns=["date", "code", "is_core", "is_ext", "is_st", "is_paused"])
         pf = pf.copy()
         if "code" in pf.columns:
             pf["code"] = pf["code"].astype(str).str.zfill(6)
@@ -656,7 +701,29 @@ class BacktestEngine:
         trades = pd.DataFrame(trade_rows) if trade_rows else _empty_trades()
         holdings = pd.DataFrame(hold_rows) if hold_rows else pd.DataFrame(
             columns=["date", "code", "weight", "holding_type", "strategy_id", "is_core", "is_ext"])
-        return BacktestResult(equity=eq, trades=trades, holdings=holdings, initial_cash=init_cash, cfg=self.cfg)
+        if self._pit_mode == "pit_per_date":
+            snap_used = sorted({v for v in self._pit_used.values() if v})
+            pit_meta = {
+                "mode": self._pit_mode,
+                "pit_enabled": bool(self._pit_used) and not self._pit_missing_dates,
+                "pit_dates": len(self._pit_used),
+                "missing_dates": len(self._pit_missing_dates),
+                "missing_status": dict(self._pit_missing_status),
+                "snapshot_dates_used": snap_used,
+                "warnings": list(self._pit_warnings),
+            }
+        elif self._pit_mode == "fallback_static_non_pit":
+            pit_meta = {"mode": self._pit_mode, "pit_enabled": False, "pit_dates": 0,
+                        "missing_dates": 0, "missing_status": {"fallback_static_non_pit": "未找到 PIT 历史成分快照，降级为全市场静态池（非 PIT）"},
+                        "snapshot_dates_used": [], "warnings": list(self._pit_warnings)}
+        else:
+            pit_meta = {"mode": self._pit_mode, "pit_enabled": False, "pit_dates": len(self._pit_used),
+                        "missing_dates": len(self._pit_missing_dates),
+                        "missing_status": dict(self._pit_missing_status),
+                        "snapshot_dates_used": sorted({v for v in self._pit_used.values() if v}),
+                        "warnings": list(self._pit_warnings)}
+        return BacktestResult(equity=eq, trades=trades, holdings=holdings, initial_cash=init_cash,
+                              cfg=self.cfg, pit_meta=pit_meta)
 
     def _norm_date(self, d) -> pd.Timestamp:
         d = pd.Timestamp(d).normalize()

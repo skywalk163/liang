@@ -81,6 +81,14 @@ risk:
   max_turnover: 0.40          # 单次调仓换手 ≤ 40%
   industry_deviation: 0.05    # 行业偏离 ±5%（可选）
   stop_trading_drawdown: 0.15
+  rules:                      # 虚拟执行风控规则模板（T-1256；默认 enabled=false，不改变旧撮合）
+    enabled: false            # true 开启；false/缺失 = 全部放行
+    max_orders_per_day: 0     # 单日最大成交笔数（含卖出；0=不限）
+    max_buys_per_day: 0       # 单日最大买入笔数（0=不限）
+    max_weight_per_stock: 0.0 # 单票集中度上限（成交后市值/权益；0=不限）；超限买单拒绝，卖出不阻断
+    max_order_amount: 0.0     # 单笔委托金额上限（元；0=不限）
+    min_cash_reserve: 0.0     # 买入后最低现金保留（元；0=不限）
+    enforce_sell_limits: false # true 时卖出也受笔数/金额限制；集中度永不阻断减仓
 
 paper:
   initial_cash: 80000

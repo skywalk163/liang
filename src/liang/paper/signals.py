@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ..config import outputs_dir
-from ..data import store
+from ..data import auxdata, pit, store
 from ..strategies import baselines as B
 
 SIGNAL_COLS = ["date", "code", "name", "action", "target_weight", "ref_price", "score",
@@ -43,24 +43,107 @@ def default_score_fn(cfg: dict, daily_trunc: pd.DataFrame):
     return B.make_score_fn(daily_trunc, names)
 
 
+def _meta_update_state(cfg: dict, meta_state: dict | None, note: str = "无信号") -> None:
+    """元标签关闭/无信号时也把摘要写进 meta_state（供自动闭环记录），不改变信号输出。"""
+    if meta_state is None:
+        return
+    try:
+        from . import meta_filter as MF
+        m = MF.get_meta_cfg(cfg)
+        meta_state.update({
+            "enabled": bool(m["enabled"]), "degraded": False,
+            "reason": ("未启用（signal_engine.meta_label.enabled=false）" if not m["enabled"] else note),
+            "threshold": float(m["prob_threshold"]), "veto_gate": bool(m["veto_gate"]),
+            "n_input": 0, "n_buy": 0, "n_scored": 0, "n_kept": 0,
+            "n_filtered": 0, "n_filtered_buy": 0, "n_degraded": 0,
+        })
+    except Exception as e:  # noqa: BLE001 配置异常时降级，不影响信号输出
+        meta_state.update({"enabled": True, "degraded": True, "reason": f"元标签配置异常降级：{e}",
+                           "n_input": 0, "n_buy": 0, "n_scored": 0, "n_kept": 0,
+                           "n_filtered": 0, "n_filtered_buy": 0, "n_degraded": 0})
+
+
+def _pit_universe_for_day(cfg: dict, df: pd.DataFrame, ts: pd.Timestamp):
+    """某交易日的 PIT 可交易股票池（核心池/补充池 + 非停牌/非 ST）。
+
+    返回 (info, allowed, pool_map)：
+      * allowed=None：PIT 快照不可用 → 调用方安全降级为原「当日可交易全集」并标记；
+      * allowed=set()：PIT 可用但当日无任何合格成员（如实为空，不静默放行）；
+      * pool_map: code -> "core"/"ext"。
+    """
+    info: dict = {"enabled": False, "status": "unavailable", "snapshot_date": None,
+                  "snapshot_dates": [], "universe_n": 0, "core_n": 0, "ext_n": 0,
+                  "tradable_n": 0, "warning": None}
+    try:
+        q = pit.query_constituents(cfg, ts)
+    except Exception as e:  # noqa: BLE001
+        q = {"status": "error", "codes": [], "warning": f"PIT 查询异常：{e}"}
+    status = str(q.get("status") or "unavailable")
+    if status != "ok" or not q.get("codes"):
+        info["status"] = status
+        info["warning"] = q.get("warning") or f"PIT 成分快照不可用（{status}）"
+        return info, None, {}
+    info.update(enabled=True, status="ok", snapshot_date=q.get("snapshot_date"),
+                snapshot_dates=list(q.get("snapshot_dates") or []),
+                universe_n=len(q.get("codes") or []))
+    try:
+        pf = auxdata.compute_pool_flags(cfg, str(ts.date()), daily=df)
+        if pf is None or len(pf) == 0:
+            info["warning"] = "PIT 股票池计算为空（无行情/状态数据）"
+            return info, set(), {}
+        pfc = pf.copy()
+        pfc["code"] = pfc["code"].astype(str).str.zfill(6)
+        pfc = pfc.drop_duplicates("code", keep="last").set_index("code")
+        for c in ("is_core", "is_ext", "is_st", "is_paused"):
+            if c not in pfc.columns:
+                pfc[c] = False
+        core = pfc["is_core"].astype(bool)
+        ext = pfc["is_ext"].astype(bool)
+        ok = (~pfc["is_paused"].astype(bool)) & (~pfc["is_st"].astype(bool)) & (core | ext)
+        allowed = set(pfc.index[ok].tolist())
+        pool_map = {c: ("core" if bool(core.get(c)) else "ext")
+                    for c in pfc.index if bool(core.get(c) or ext.get(c))}
+        info.update(core_n=int(core.sum()), ext_n=int(ext.sum()), tradable_n=len(allowed))
+        if len(allowed) == 0:
+            info["warning"] = "PIT 快照存在但当日可交易股票池为空（不静默放行）"
+        return info, allowed, pool_map
+    except Exception as e:  # noqa: BLE001 计算异常 → 安全降级并标记
+        info.update(enabled=False, status="pool_error", warning=f"PIT 股票池计算失败：{e}",
+                    core_n=0, ext_n=0, tradable_n=0)
+        return info, None, {}
+
+
+def _with_pit(df: pd.DataFrame, pit_info: dict) -> pd.DataFrame:
+    df.attrs["pit_universe"] = dict(pit_info)
+    return df
+
+
 def generate_signal(cfg: dict, daily: pd.DataFrame, date, scores: pd.Series | None = None,
                     holdings: pd.DataFrame | dict | None = None, strategy_id: str = "s1",
-                    score_fn=None, top_k: int | None = None) -> pd.DataFrame:
+                    score_fn=None, top_k: int | None = None,
+                    meta_state: dict | None = None) -> pd.DataFrame:
     """生成某日盘后信号（次日目标持仓/调仓清单）。
 
     - ``daily`` 会被截断到 ``<= date``，保证不使用未来数据（盲测重放）；
     - ``holdings``：当前虚拟账户持仓（DataFrame 含 code/shares/holding_type 或 dict code→info/权重）；
-    - ``scores`` 给定则直接使用（视为该日已算好的分数），否则用 S1 三因子复合分（或传入的 score_fn）。
+    - ``scores`` 给定则直接使用（视为该日已算好的分数），否则用 S1 三因子复合分（或传入的 score_fn）；
+    - ``meta_state``：可选 dict 出参；元标签滤波（``cfg.signal_engine.meta_label.enabled``，默认关闭）
+      启用时写入摘要（阈值/训练样本/过滤数量/降级原因等）。关闭时信号输出与旧行为逐列一致。
     """
     df = _norm_dates(daily)
     ts = pd.Timestamp(date).normalize()
     df = df[df["date"] <= ts]
     if len(df) == 0:
+        _meta_update_state(cfg, meta_state, note="无信号（无数据）")
         return pd.DataFrame(columns=SIGNAL_COLS)
     day = df[df["date"] == ts]
     if len(day) == 0:
+        _meta_update_state(cfg, meta_state, note="无信号（当日无数据）")
         return pd.DataFrame(columns=SIGNAL_COLS)
     day = day.drop_duplicates("code", keep="last").set_index("code")
+    # PIT 股票池（严格 as-of）：可用时只允许当时可见的核心池/补充池进入候选与买入；
+    # 不可用时安全降级为原「当日可交易全集」并在结果/理由中显式标记，不伪装已启用 PIT。
+    pit_info, allowed, pool_map = _pit_universe_for_day(cfg, df, ts)
     if scores is None:
         if score_fn is None:
             score_fn = default_score_fn(cfg, df)
@@ -72,9 +155,12 @@ def generate_signal(cfg: dict, daily: pd.DataFrame, date, scores: pd.Series | No
         tradable = day[(day["close"] > 0) & (day.get("volume", 1) > 0)].index
     else:
         tradable = day[day["close"] > 0].index
+    if allowed is not None:
+        tradable = [c for c in tradable if c in allowed]
     codes = [c for c in tradable if c in s.index]
     if not codes:
-        return pd.DataFrame(columns=SIGNAL_COLS)
+        _meta_update_state(cfg, meta_state, note="无信号（无有效打分/可交易标的）")
+        return _with_pit(pd.DataFrame(columns=SIGNAL_COLS), pit_info)
     b = cfg.get("backtest", {}) or {}
     k = int(top_k if top_k is not None else b.get("top_k", 50))
     k = max(1, min(k, len(codes)))
@@ -95,6 +181,18 @@ def generate_signal(cfg: dict, daily: pd.DataFrame, date, scores: pd.Series | No
             for c, v in holdings.items():
                 held[str(c).zfill(6)] = v if isinstance(v, dict) else {"shares": v}
 
+    pit_on = bool(pit_info.get("enabled"))
+    degraded_note = "" if pit_on else "；PIT股票池不可用，已降级为当日可交易全集"
+
+    def _pool_of(code: str, held_info=None) -> str:
+        if pit_on:
+            if code in pool_map:
+                return pool_map[code]
+            if held_info is not None:
+                return str(held_info.get("pool", "core") or "core")
+            return "core"
+        return "core"
+
     rows = []
     for i, c in enumerate(ranked):
         px = float(day.at[c, "close"])
@@ -114,21 +212,50 @@ def generate_signal(cfg: dict, daily: pd.DataFrame, date, scores: pd.Series | No
             reason = "跌出 TopK，清仓"
         rows.append({"date": ts.strftime("%Y-%m-%d"), "code": c, "name": str(day.at[c, "name"]) if "name" in day.columns else c,
                      "action": action, "target_weight": round(float(tw), 6), "ref_price": px, "score": round(score, 6),
-                     "holding_type": ht, "pool": "core", "strategy_id": strategy_id, "reason": reason})
-    # 持仓中未出现在打分里的标的也给出卖出信号（确保不会永久遗留）
+                     "holding_type": ht, "pool": _pool_of(c, held.get(c)), "strategy_id": strategy_id,
+                     "reason": reason + degraded_note})
+    # 持仓中未进入目标（含：无有效打分 / 不在 PIT 可交易池 / 停牌无成交）的标的给出卖出信号（确保不会永久遗留）
+    in_rows = {r["code"] for r in rows}
     for c, h in held.items():
-        if c not in s.index and c not in target and c in day.index:
-            if not any(r["code"] == c for r in rows):
-                rows.append({"date": ts.strftime("%Y-%m-%d"), "code": c, "name": str(day.at[c, "name"]) if "name" in day.columns else c,
-                             "action": "卖", "target_weight": 0.0, "ref_price": float(day.at[c, "close"]),
-                             "score": np.nan, "holding_type": str(h.get("holding_type", "swing")), "pool": "core",
-                             "strategy_id": strategy_id, "reason": "跌出股票池/无有效打分"})
+        if c in target or c in in_rows or c not in day.index:
+            continue
+        if c not in s.index:
+            why = "跌出股票池/无有效打分"
+        elif allowed is not None and c not in allowed:
+            why = "不在 PIT 可交易股票池（核心/补充池/停牌/ST 过滤）"
+        else:
+            why = "不在当日可交易池（停牌/无成交）"
+        rows.append({"date": ts.strftime("%Y-%m-%d"), "code": c, "name": str(day.at[c, "name"]) if "name" in day.columns else c,
+                     "action": "卖", "target_weight": 0.0, "ref_price": float(day.at[c, "close"]),
+                     "score": np.nan, "holding_type": str(h.get("holding_type", "swing")), "pool": _pool_of(c, h),
+                     "strategy_id": strategy_id, "reason": why + degraded_note})
     out = pd.DataFrame(rows, columns=SIGNAL_COLS)
     if len(out):
         out["_o"] = out["action"].map(ACTION_ORDER).fillna(3)
         out = out.sort_values(["_o", "score", "code"], ascending=[True, False, True]).drop(columns="_o").reset_index(drop=True)
         out["score"] = out["score"].astype(float)
-    return out
+        # 可选：元标签信号滤波（默认关闭；开启后只否决买入候选，卖出/持有原样保留）
+        from . import meta_filter as MF
+        try:
+            _mcfg = MF.get_meta_cfg(cfg)
+        except Exception as e:  # noqa: BLE001 配置异常 → 安全降级，保留原始信号
+            if isinstance(meta_state, dict):
+                meta_state.update({"enabled": True, "degraded": True,
+                                   "reason": f"元标签配置异常降级：{e}",
+                                   "n_input": int(len(out)),
+                                   "n_buy": int((out["action"] == "买").sum()),
+                                   "n_scored": 0, "n_kept": int(len(out)),
+                                   "n_filtered": 0, "n_filtered_buy": 0, "n_degraded": 0})
+            return _with_pit(out, pit_info)
+        if _mcfg.get("enabled"):
+            out = MF.filter_signal_frame(out, df, date=ts, cfg=cfg, scores=scores, score_fn=score_fn, state=meta_state)
+            if len(out):
+                out = out[SIGNAL_COLS].reset_index(drop=True)
+        else:
+            _meta_update_state(cfg, meta_state, note="无信号")
+    else:
+        _meta_update_state(cfg, meta_state, note="无信号")
+    return _with_pit(out, pit_info)
 
 
 def write_signal(df: pd.DataFrame, cfg: dict, date) -> dict:

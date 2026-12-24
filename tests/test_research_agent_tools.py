@@ -265,6 +265,8 @@ def test_default_toolbox_does_not_touch_production_data():
     prod_root = Path(AT._config.repo_root())
     data_dir = prod_root / "data"
     log = prod_root / "docs" / "实验记录.md"
+    research_dir = prod_root / "data" / "research"
+    research_existed = research_dir.exists()
 
     def _snap():
         entries = []
@@ -285,7 +287,8 @@ def test_default_toolbox_does_not_touch_production_data():
     dry = box.call("research_pre_register", {"n": 1, "seed": 3, "week": "2099W02"})
     assert dry["ok"] and dry["wrote"] is False
     assert _snap() == before
-    assert not (prod_root / "data" / "research").exists()
+    # 生产目录允许已有真实队列；关键是不因只读/dry-run 调用而新建或改变它（新文件已由 _snap 捕获）。
+    assert research_dir.exists() == research_existed
 
 
 def test_mcp_stdio_jsonrpc_and_cli(tmp_path):

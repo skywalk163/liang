@@ -18,7 +18,7 @@ import hashlib
 import numpy as np
 import pandas as pd
 
-from . import sources, store
+from . import pit, sources, store
 from .store import normalize_code
 
 INDEX_LIST = ["000300", "000905", "000906", "000852", "000985"]
@@ -122,55 +122,105 @@ def fetch_constituents_ak(index_code: str) -> pd.DataFrame:
     raise RuntimeError(f"fetch_constituents_ak({index_code}) 全部接口失败")
 
 
+def _offline_snapshot_history(cfg: dict, codes: list[str]) -> pd.DataFrame:
+    """离线合成多期历史成分快照（source=synthetic，确定性）。
+
+    沿本地日线交易轴取「区间起点 / 中间 / 最新」至少三期；最新一期覆盖全部代码并
+    沿用 000300=前 60% / 000905=后 40% 的划分；更早的期按确定性位移轮换，并让
+    少数代码只在更晚的期才出现（模拟新纳入/历史缺失），从而构成真实可审计的
+    成分轮换，且绝不把最新一期冒充历史。
+    """
+    if not codes:
+        return pd.DataFrame(columns=pit.SNAPSHOT_COLUMNS)
+    dates = store.trade_dates(cfg)
+    if not dates:
+        d0, d1 = store.date_range(cfg)
+        dates = [d for d in (d0, d1) if d]
+    if not dates:
+        dates = [str(pd.Timestamp.today().date())]
+    n = len(dates)
+    idxs = sorted({0, n // 2, n - 1})
+    snap_dates = [dates[i] for i in idxs]
+    codes = sorted(codes)
+    m = len(codes)
+    k = max(1, int(round(m * 0.6)))
+    rows: list[dict] = []
+    for s, d in enumerate(snap_dates):
+        if s == len(snap_dates) - 1:
+            c300, c500 = codes[:k], codes[k:]
+        else:
+            # 越早的期漏掉的「后来者」越多；成员在剩余代码中确定性轮转
+            drop = min(len(snap_dates) - 1 - s, max(0, m - 2))
+            avail = codes[:m - drop] if drop else list(codes)
+            shift = (s + 1) * max(1, m // 5) % max(1, len(avail))
+            rot = avail[shift:] + avail[:shift]
+            kk = max(1, int(round(len(rot) * 0.6)))
+            c300, c500 = rot[:kk], rot[kk:]
+        for c in c300:
+            rows.append({"date": d, "index_code": "000300", "code": c})
+        for c in c500:
+            rows.append({"date": d, "index_code": "000905", "code": c})
+    return pit.normalize_snapshots(pd.DataFrame(rows))
+
+
 def sync_constituents(cfg: dict, offline: bool = False, force: bool = False) -> pd.DataFrame:
-    """指数成分快照（as-of 语义：snapshot date = 本地日线最新日）。"""
+    """指数成分快照（PIT 多期历史语义）。
+
+    * 已有快照且非 force：直接返回；
+    * ``offline=True``：基于本地日线跨度生成确定性的多期快照（起点/中间/最新，
+      成分有轮换，source=synthetic）；force 时整体重建；
+    * 联网：抓取的最新快照写入其真实抓取日期，按 upsert 追加，**不覆盖已有历史**；
+      抓取全失败时：已有快照则保留，否则回退离线合成历史。
+    """
     have = store.read_aux(cfg, "index_constituents")
-    if have is not None and not force and len(have):
-        return have
+    have_norm = pit.normalize_snapshots(have)
+    if len(have_norm) and not force:
+        return have_norm
+
     d1 = store.latest_date(cfg) or str(pd.Timestamp.today().date())
     daily = store.read_daily(cfg, end=d1)
     codes = sorted(daily["code"].unique()) if len(daily) else []
+
+    if offline:
+        out = _offline_snapshot_history(cfg, codes)
+        return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert", source="synthetic")
+
     frames = []
-    source = "akshare"
-    if not offline:
-        for idx in ("000300", "000905"):
-            try:
-                c = fetch_constituents_ak(idx)
-                c["index_code"] = idx
-                frames.append(c)
-            except Exception:  # noqa: BLE001
-                continue
-    if not frames:
-        source = "synthetic"
-        k = max(1, int(round(len(codes) * 0.6)))
-        frames.append(pd.DataFrame({"index_code": "000300", "code": codes[:k]}))
-        frames.append(pd.DataFrame({"index_code": "000905", "code": codes[k:]}))
-    out = pd.concat(frames, ignore_index=True)
-    out["code"] = out["code"].map(normalize_code)
-    out["index_code"] = out["index_code"].astype(str).str.zfill(6)
-    out["date"] = pd.Timestamp(d1)
-    out = out[["index_code", "code", "date"]].drop_duplicates().reset_index(drop=True)
-    store.write_aux(cfg, "index_constituents", out)
-    store.write_aux(cfg, "index_constituents_meta", pd.DataFrame([{"source": source, "updated": pd.Timestamp.now().isoformat()}]))
-    return out
+    for idx in ("000300", "000905"):
+        try:
+            c = fetch_constituents_ak(idx)
+            c["index_code"] = idx
+            frames.append(c)
+        except Exception:  # noqa: BLE001
+            continue
+    if frames:
+        out = pd.concat(frames, ignore_index=True)
+        out["code"] = out["code"].map(normalize_code)
+        out["index_code"] = out["index_code"].astype(str).str.zfill(6)
+        out["date"] = pd.Timestamp.today().normalize()  # 真实抓取日：只从今天起生效
+        return pit.write_snapshots(cfg, out, mode="upsert", source="akshare")
+
+    if len(have_norm):
+        # 联网失败不覆盖已有历史快照
+        return have_norm
+    out = _offline_snapshot_history(cfg, codes)
+    return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert", source="synthetic")
 
 
-def constituents_asof(cfg: dict, date: str, index_code: str | None = None) -> list[str]:
-    """按“调仓日生效成分”：取 date ≤ 目标日的最近一期快照。"""
-    df = store.read_aux(cfg, "index_constituents")
-    if df is None or len(df) == 0:
-        df = sync_constituents(cfg, offline=True, force=True)
-    df = df.copy()
-    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
-    target = pd.Timestamp(date).normalize()
-    avail = df[df["date"] <= target]
-    if len(avail) == 0:
-        avail = df
-    snap = avail["date"].max()
-    cur = avail[avail["date"] == snap]
-    if index_code:
-        cur = cur[cur["index_code"].astype(str).str.zfill(6) == str(index_code).zfill(6)]
-    return sorted(cur["code"].map(normalize_code).unique().tolist())
+def constituents_asof(cfg: dict, date: str, index_code: str | None = None,
+                      strict: bool = True, warn: bool = True) -> list[str]:
+    """严格 point-in-time 成分：仅用 snapshot_date <= 目标日的最近快照。
+
+    * 目标日早于首个快照：返回空并显式告警（strict=True，默认），不回填未来/最新快照；
+    * ``strict=False`` 仅作历史兼容（回退最新快照并告警，不可用于回测）；
+    * 本地无快照时先尝试离线合成多期历史（不联网）。
+    """
+    if len(pit.read_snapshots(cfg)) == 0:
+        try:
+            sync_constituents(cfg, offline=True, force=False)
+        except Exception:  # noqa: BLE001 合成失败不阻塞查询，由 pit 给出空/告警
+            pass
+    return pit.constituents_asof(cfg, date, index_code=index_code, strict=strict, warn=warn)
 
 
 # ---------------------------- 行业 ----------------------------

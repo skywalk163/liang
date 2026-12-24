@@ -4,6 +4,10 @@
 - 组合回撤 >= drawdown_half（默认 10%）→ 次日开盘全部持仓减半（half）；
 - 组合回撤 >= drawdown_stop（默认 15%）→ 次日开盘清仓并停机 cooldown_days（默认 5）个交易日；
 - 回撤回到 half*0.5 以下 → 解除 half 标记（下次再触发）；回撤回到 0（创新高）→ 解除 stop 标记。
+
+实时虚拟执行风控规则模板（T-1256，``cfg["risk"]["rules"]``，默认关闭）由
+``liang.paper.risk_rules`` 实现；本模块提供薄适配入口（``rules_enabled`` /
+``make_rule_engine`` / ``evaluate_paper_order``），避免本模块与 paper 包循环依赖。
 """
 from __future__ import annotations
 
@@ -138,3 +142,26 @@ def risk_check_series(equity: pd.Series | pd.DataFrame, cfg: dict | None = None)
             continue
         br.step(float(v), date=d)
     return br.frame()
+
+# ---------------------------------------------------------------------------
+# 虚拟执行风控规则模板适配（T-1256；实现见 liang.paper.risk_rules）
+# ---------------------------------------------------------------------------
+def rules_enabled(cfg: dict | None = None) -> bool:
+    """当前配置是否开启虚拟执行风控规则（默认 False；配置异常安全降级为 False）。"""
+    try:
+        from ..paper.risk_rules import load_rules
+        return bool(load_rules(cfg)[0].get("enabled", False))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def make_rule_engine(cfg: dict | None = None, **kwargs):
+    """构造虚拟执行风控规则引擎（``liang.paper.risk_rules.RiskRuleEngine``）。"""
+    from ..paper.risk_rules import RiskRuleEngine
+    return RiskRuleEngine(cfg, **kwargs)
+
+
+def evaluate_paper_order(cfg: dict | None, side: str, code: str = "", amount: float = 0.0, **kwargs) -> dict:
+    """一次性评估一笔虚拟委托（放行/拒绝、原因码、规则值与计算依据；可 JSON 序列化）。"""
+    from ..paper.risk_rules import evaluate_order
+    return evaluate_order(cfg, side, code, amount, **kwargs)

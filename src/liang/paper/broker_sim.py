@@ -13,6 +13,7 @@ import pandas as pd
 from ..backtest import costs as cost_mod
 from ..data import store as _store
 from ..strategies import baselines as B
+from . import risk_rules as RR
 from . import signals as SIG
 from .ledger import Ledger
 
@@ -81,7 +82,9 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
         return {"date": ds, "error": "no_data", "missed": True, "skipped": False}
     if L.has_account(ds):
         acc = L.get_account(ds)
-        return {"date": ds, "skipped": True, "reason": "already_done", "equity": acc["equity"], "cash": acc["cash"]}
+        _r = RR.load_rules(cfg)[0]
+        return {"date": ds, "skipped": True, "reason": "already_done", "equity": acc["equity"], "cash": acc["cash"],
+                "risk": {"enabled": bool(_r.get("enabled", False)), "skipped": True, "rejected": 0, "rejects": []}}
     prev_ds = _prev_date(daily, ds)
     acc = L.latest_account(before=ds)
     if acc is not None:
@@ -133,8 +136,14 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
                 return v
         return None
 
+    # ---------- 虚拟执行风控规则（默认 disabled，不改变旧撮合行为） ----------
+    risk_engine = RR.RiskRuleEngine(
+        cfg, date=ds, cash=cash,
+        equity=cash + sum(p["shares"] * (open_px(c) or p["last_price"]) for c, p in positions.items()),
+        positions={c: p["shares"] * (open_px(c) or p["last_price"]) for c, p in positions.items()})
+
     trades: list[dict] = []
-    # ---------- 卖出（先卖后买）----------
+    # ---------- 卖出（先卖后买；卖出默认优先且默认豁免笔数/集中度限制）----------
     sell_codes = [c for c in positions if c in sig_map and str(sig_map[c]["action"]) == "卖"]
     for c, p in positions.items():
         if p.get("holding_type") == "short" and str(p.get("entry_date", "")) < ds and c not in sell_codes:
@@ -151,14 +160,23 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
         sh = int(p["shares"])
         amount = sh * px
         fee = cost_mod.trade_fee(amount, "sell", costs)
+        ev_sell = risk_engine.evaluate_order("sell", c, amount=amount, price=px, shares=sh,
+                                             equity=risk_engine.equity, cash_after=None)
+        if not ev_sell["allow"]:
+            risk_engine.record_reject(ev_sell)
+            _reject(c, "sell", str(ev_sell["reason"]))
+            continue
         cash += amount - fee
         pnl = (px - float(p["cost_price"])) * sh - fee
         trades.append({"date": ds, "code": c, "side": "sell", "price": px, "shares": sh, "amount": amount, "fees": fee,
                        "holding_type": p["holding_type"], "strategy_id": p["strategy_id"], "reason": "signal_sell", "pnl": pnl})
+        risk_engine.record_fill("sell", c, amount)
         del positions[c]
 
     # ---------- 买入 ----------
     equity_open = cash + sum(p["shares"] * (open_px(c) or p["last_price"]) for c, p in positions.items())
+    risk_engine.set_context(equity=equity_open, cash=cash,
+                            positions={c: p["shares"] * (open_px(c) or p["last_price"]) for c, p in positions.items()})
     short_val = sum(p["shares"] * (open_px(c) or p["last_price"]) for c, p in positions.items() if p["holding_type"] == "short")
     for c, r in sig_map.items():
         if str(r["action"]) != "买" or c in positions:
@@ -191,6 +209,14 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
             continue
         amount = sh * px
         fee = cost_mod.trade_fee(amount, "buy", costs)
+        # 单票集中度硬熔断 / 笔数限制：被拒买单不成交、不扣现金、不建仓
+        ev_buy = risk_engine.evaluate_order("buy", c, amount=amount, price=px, shares=sh,
+                                            equity=equity_open, cash_after=cash - amount - fee,
+                                            current_position_value=risk_engine.positions.get(c, 0.0))
+        if not ev_buy["allow"]:
+            risk_engine.record_reject(ev_buy)
+            _reject(c, "buy", str(ev_buy["reason"]))
+            continue
         cash -= amount + fee
         positions[c] = {"code": c, "shares": int(sh), "cost_price": px, "last_price": px,
                         "holding_type": str(r.get("holding_type", "swing")), "entry_date": ds,
@@ -198,6 +224,7 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
         trades.append({"date": ds, "code": c, "side": "buy", "price": px, "shares": int(sh), "amount": amount, "fees": fee,
                        "holding_type": positions[c]["holding_type"], "strategy_id": positions[c]["strategy_id"],
                        "reason": "signal_buy", "pnl": 0.0})
+        risk_engine.record_fill("buy", c, amount)
         if positions[c]["holding_type"] == "short":
             short_val += amount
 
@@ -216,7 +243,7 @@ def run_paper(cfg: dict, daily: pd.DataFrame, date=None, ledger: Ledger | None =
     return {"date": ds, "skipped": False, "equity": float(equity), "cash": float(cash), "market_value": float(mv),
             "n_positions": len(pos_list), "trades": len(trades),
             "buys": sum(1 for t in trades if t["side"] == "buy"), "sells": sum(1 for t in trades if t["side"] == "sell"),
-            "missed": False}
+            "missed": False, "risk": risk_engine.summary()}
 
 
 def cnt_short(positions: dict) -> int:

@@ -106,8 +106,11 @@ def cmd_data_sync(args) -> int:
             if src != "akshare":
                 print(f"[liang] --core-only：未能获取真实指数成分（source={src}），中止同步")
                 return 2
+            # 只按最新一期快照过滤（历史快照仅供 PIT 回测，不代表当前核心池）
+            latest_date = pd.to_datetime(cons["date"]).max() if len(cons) else None
+            cons_latest = cons[pd.to_datetime(cons["date"]) == latest_date] if len(cons) else cons
             stock_list = sync_stock_list(cfg, offline=False, limit=0)
-            stock_list = filter_core_stock_list(stock_list, cons)
+            stock_list = filter_core_stock_list(stock_list, cons_latest)
             if limit and limit > 0:
                 stock_list = stock_list.head(limit).reset_index(drop=True)
             print(f"[liang] --core-only：核心池成分 {len(stock_list)} 只，本次同步 {len(stock_list)} 只")
@@ -158,6 +161,12 @@ def cmd_data_sync(args) -> int:
         try:
             res = auxdata.ensure_aux(cfg, offline=offline or not has_local, force=True, date=latest)
             print(f"[liang] aux：index_daily={res['index_daily']} constituents={res['index_constituents']} industry={res['industry']} status={res['daily_status']} pool={res['pool_flags']}")
+            cons_tbl = store.read_aux(cfg, "index_constituents")
+            if cons_tbl is not None and len(cons_tbl):
+                n_snap = pd.to_datetime(cons_tbl["date"]).dt.normalize().nunique()
+                first = str(pd.to_datetime(cons_tbl["date"]).min().date())
+                last = str(pd.to_datetime(cons_tbl["date"]).max().date())
+                print(f"[liang] 成分快照：{n_snap} 期（{first} ~ {last}，PIT 严格 as-of）")
         except Exception as e:  # noqa: BLE001
             print(f"[liang] aux 构建失败（不影响日线）：{e}")
     if do_quality:

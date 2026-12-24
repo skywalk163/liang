@@ -13,6 +13,14 @@
 - **执行**：回测与虚拟模拟盘全自动撮合（允许大量自动化测试）；**真实交易不接 QMT/PTrade/vn.py，不写真实委托，不存账户密钥**；如未来启用真钱，仍为"盘后信号 + 手工下单"。
 - **合规**：不荐股、不代客理财、不公开传播信号、不碰红线。
 
+## v0.4 可信度与效率升级（2026-12-24）
+
+- **PIT 历史成分股**：严格 as-of 查询历史成分快照，禁止用最新成分回填过去；提供幸存者偏差审计。离线模式生成多期合成历史快照（标记 `synthetic`），真实历史快照需本地日期快照输入；回测、盘后信号、自动闭环均已接入。
+- **虚拟执行风控规则模板**：`configs/base.yaml` 的 `risk.rules` 支持单日成交/买入笔数、单票集中度、单笔金额与现金保留硬约束；默认 `enabled: false` 保持旧撮合行为，开启后卖出优先、超限买单拒绝并留痕。
+- **向量化参数扫描**：`research/parameter_scan.py` + `liang research scan` 批量探索参数曲面，接入研究队列预注册、周配额与实验记录。
+- **元标签信号滤波接入**：复用 `model/meta_label.py` 与 `regime/gate.py`，`signal_engine.meta_label` 可选开启；样本不足/无标签安全降级保留原信号。
+- 详见：[docs/PIT与幸存者偏差.md](docs/PIT与幸存者偏差.md)、[docs/风控规则模板.md](docs/风控规则模板.md)、[docs/向量化参数扫描.md](docs/向量化参数扫描.md)、[docs/元标签信号滤波接入.md](docs/元标签信号滤波接入.md)。
+
 ## 安装
 
 要求 Python ≥ 3.11（Windows / macOS / Linux 均可；离线模式不需要联网）。
@@ -129,6 +137,7 @@ $py -m liang auto monthly --dry-run --offline
 | `liang report --paper\|--weekly\|--monthly [--offline]` | 生成模拟盘/周度/月度报告 |
 | `liang auto daily\|weekly\|monthly [--dry-run] [--offline]` | 无人值守自动闭环（推荐入口） |
 | `liang research run --weekly\|--monthly [--dry-run] [--offline]` | 自动研究流水线（候选生成/预注册/初筛/回测/评审/晋级） |
+| `liang research scan [--grid PATH] [--dry-run] [--offline] [--top-n N]` | 向量化参数网格扫描，top 组合按预注册入研究队列（支持 `--start/--end/--max-combos`） |
 | `liang strategies list\|show` | 查看策略注册表与生命周期状态 |
 | 全局参数 `--home <dir>` / `--config <yaml>` | 重定向项目根与配置（零环境验收用 `--home`） |
 
@@ -166,10 +175,15 @@ liang/
 │   ├── 梁文锋投资思想.md   # 方法论来源整理
 │   ├── 实验记录.md         # 预注册账本 + 自动追加的 EXP 流水
 │   ├── 决策日志.md         # 规则层 ADR
-│   ├── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距）
-│   └── 跨平台与扩展接口.md # 路径/临时目录约定 + 另类数据与模型扩展接口用法
+│   ├── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距；v0.4 增量验收见 §8）
+│   ├── 跨平台与扩展接口.md # 路径/临时目录约定 + 另类数据与模型扩展接口用法
+│   ├── PIT与幸存者偏差.md   # 历史成分快照、严格 as-of、幸存者偏差审计与回测/信号/auto 接入
+│   ├── 风控规则模板.md     # 虚拟撮合单日笔数/单票集中度硬熔断配置与拒绝原因
+│   ├── 向量化参数扫描.md   # 参数曲面扫描 API、CLI research scan 与研究队列接入
+│   └── 元标签信号滤波接入.md # meta_label + regime gate 接入盘后信号/自动闭环与安全降级
 ├── research/
-│   └── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级
+│   ├── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级
+│   └── parameter_scan.py  # 向量化参数网格扫描（无未来函数、CSV/MD/JSON 报告）
 ├── src/liang/
 │   ├── cli.py / config.py / auto.py / alerts.py / reports.py
 │   ├── data/              # 行情源、同步、质检、辅助数据、基本面
@@ -183,7 +197,7 @@ liang/
 ├── scripts/
 │   ├── verify.py          # 统一测试入口（短 TMP/TEMP + PYTHONPATH）
 │   └── install_tasks.ps1  # Windows 计划任务安装/预览/卸载
-├── tests/                 # 24 个测试文件（单元 + 无未来函数 + 端到端 test_e2e.py）
+├── tests/                 # 46 个测试文件（单元 + 无未来函数 + 端到端 test_e2e.py + v0.4 系列验收）
 └── outputs/               # 运行产物（不入库）：reports/、signals/、factors/、alerts/、pred/
 ```
 
@@ -193,6 +207,7 @@ liang/
 - [x] 任务书 v0.3（新增 T-18 ~ T-22）
 - [x] M0 → M8 实现完成（T-01 ~ T-22 全部合入；含 T-1211 DuckDB WAL 跨进程兼容修复）
 - [x] T-17 总验收报告已生成：[docs/总验收报告.md](docs/总验收报告.md)
+- [x] v0.4 可信度与效率升级（T-1254 ~ T-1259）完成：PIT 历史成分与幸存者偏差审计、虚拟执行风控规则模板、向量化参数扫描、元标签信号滤波接入；全量测试与文档收口完成（详见总验收报告 §8）
 
 ## 文档
 
@@ -205,3 +220,9 @@ liang/
 | [docs/实验记录.md](docs/实验记录.md) | 预注册账本（自动研究流水线写入） |
 | [docs/梁文锋投资思想.md](docs/梁文锋投资思想.md) | 方法论来源与 11 条原则 |
 | [docs/决策日志.md](docs/决策日志.md) | 规则层 ADR（如虚拟资金、常青/时效两本账） |
+| [docs/PIT与幸存者偏差.md](docs/PIT与幸存者偏差.md) | 历史成分快照 schema、严格 as-of 语义、幸存者偏差审计与回测/信号/自动闭环接入 |
+| [docs/风控规则模板.md](docs/风控规则模板.md) | 虚拟撮合风控规则配置、拒绝原因码、卖出优先豁免与真实执行差距 |
+| [docs/向量化参数扫描.md](docs/向量化参数扫描.md) | 参数网格扫描 API、指标与成本假设、研究流水线/CLI 接入、性能边界 |
+| [docs/元标签信号滤波接入.md](docs/元标签信号滤波接入.md) | 元标签滤波配置、因果/PIT 保证、安全降级矩阵与自动闭环接入 |
+| [docs/前向判决与一致性审计.md](docs/前向判决与一致性审计.md) | 前向纸面测试统计判决、回测-模拟盘逐笔一致性审计与告警 |
+| [docs/Agentic研究接口.md](docs/Agentic研究接口.md) | 研究流水线 Agent/MCP 只读查询与受控研究工具接口 |

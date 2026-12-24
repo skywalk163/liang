@@ -214,6 +214,9 @@ def test_cmd_research_cli_dry_run(tmp_path, capsys):
     rc = mod.cmd_research(SimpleNamespace(cfg=cfg, weekly=True, monthly=False, dry_run=True, offline=True, date=None))
     out = capsys.readouterr().out
     assert rc == 0 and "周度挖掘" in out
+    # CLI 周度 dry-run 不得创建研究队列/目录或实验记录
+    assert not (tmp_path / "data" / "research").exists()
+    assert not (tmp_path / "docs" / "实验记录.md").exists()
     rc2 = mod.cmd_research(SimpleNamespace(cfg=cfg, weekly=False, monthly=True, dry_run=True, offline=True, date=None))
     out2 = capsys.readouterr().out
     assert rc2 == 0 and "月度评审" in out2

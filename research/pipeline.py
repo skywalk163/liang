@@ -7,12 +7,16 @@
 - 回测：标准成本后回测（样本外区间）；
 - 评审：按规则打分，达标 → backtest_pass（月度再晋级 paper 虚拟观察）；不满足 → 记录原因淘汰；
 - 预算：每日研究时长上限、每周新候选上限、每月晋级上限、在线策略上限；
-- 自动追加 docs/实验记录.md；不做暴力枚举，不做深度学习因子生成，不自动修改在线策略参数。
+- 自动追加 docs/实验记录.md；不做暴力枚举，不做深度学习因子生成，不自动修改在线策略参数；
+- 批量参数曲面探索（T-1258）：``run_parameter_scan`` 调用 ``research/parameter_scan.py`` 的向量化扫描，
+  把排序靠前的参数组合按预注册要求写入研究队列并追加实验记录，遵守周配额/每日时长上限，不自动改在线策略。
 
-本文件也作为 CLI 动态入口：``liang research run --weekly|--monthly [--dry-run]``。
+本文件也作为 CLI 动态入口：``liang research run --weekly|--monthly [--dry-run]`` 与
+``liang research scan [--grid PATH] [--dry-run]``。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time as _time
@@ -558,6 +562,22 @@ def _online_corr(cfg: dict, score_wide: pd.DataFrame, daily: pd.DataFrame,
     return float(np.mean(corrs)) if corrs else None
 
 
+class _DryRunQueueView:
+    """dry-run 只读队列视图：读取既有队列计数，但不创建目录/数据库。"""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+
+    def count_week(self, week: str) -> int:
+        df = _scan_read_queue_df(self.cfg, "week")
+        if df is None or len(df) == 0:
+            return 0
+        return int(df["week"].astype(str).eq(str(week)).sum())
+
+    def close(self) -> None:
+        return None
+
+
 def run_weekly(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = False, n_candidates: int | None = None,
                seed: int | None = None, dry_run: bool = False, now=None, time_limit_min: float | None = None,
                thresholds: dict | None = None, queue: ResearchQueue | None = None,
@@ -568,7 +588,14 @@ def run_weekly(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = Fal
     limit_min = float(p["daily_time_limit_min"] if time_limit_min is None else time_limit_min)
     wk = week_tag(now)
     own_q = queue is None
-    q = queue if queue is not None else ResearchQueue(cfg)
+    if queue is not None:
+        q = queue
+    elif dry_run:
+        # dry-run 不得创建/写入生产队列；仅以只读视图读取既有计数。
+        q = _DryRunQueueView(cfg)
+        own_q = False
+    else:
+        q = ResearchQueue(cfg)
     try:
         return _run_weekly_inner(cfg, daily, offline, dry_run, thresholds, q, registry, t0, p, limit_min, wk,
                                  n_candidates, seed)
@@ -738,6 +765,294 @@ def run_monthly(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = Fa
 
 
 # ---------------------------------------------------------------------------
+# 批量参数曲面探索（T-1258）：向量化参数扫描 → 预注册入队 → 实验记录
+# ---------------------------------------------------------------------------
+DEFAULT_SCAN_GRID = {"top_k": [5, 10], "rebalance_days": [5, 10]}
+SCAN_MAX_REPORT_SKIPPED = 50
+
+
+def _load_parameter_scan():
+    """动态加载同目录 ``parameter_scan.py``（T-1257 向量化扫描模块）。"""
+    import importlib.util as _iu
+
+    name = "liang_research_parameter_scan"
+    mod = sys.modules.get(name)
+    if mod is None:
+        p = Path(__file__).resolve().parent / "parameter_scan.py"
+        if not p.exists():
+            raise FileNotFoundError(f"找不到向量化参数扫描模块：{p}")
+        spec = _iu.spec_from_file_location(name, p)
+        mod = _iu.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _scan_py(v):
+    """numpy 标量 → Python 原生类型（保证参数签名与队列 JSON 一致）。"""
+    if isinstance(v, np.generic):
+        return v.item()
+    return v
+
+
+def _scan_params_sig(params: dict) -> str:
+    return json.dumps({str(k): _scan_py(v) for k, v in params.items()}, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _scan_candidate_id(week: str, params: dict) -> str:
+    h = hashlib.sha1(_scan_params_sig(params).encode("utf-8")).hexdigest()[:8]
+    return f"scan_{week}_{h}"
+
+
+def _scan_params_label(params: dict) -> str:
+    return ",".join(f"{k}={v}" for k, v in sorted(params.items()))
+
+
+def _scan_read_queue_df(cfg: dict, cols: str) -> pd.DataFrame | None:
+    """只读读取既有队列（不创建目录/文件、不改动库）。
+
+    同进程已有缓存读写连接时直接复用；否则文件存在时尝试 read_only 连接。
+    """
+    p = Path(cfg.get("_root", ".")) / "data" / "research" / "research.duckdb"
+    if not p.exists():
+        return None
+    con = _CONN_CACHE.get(str(p.resolve()))
+    opened = False
+    if con is None:
+        try:
+            con = duckdb.connect(str(p), read_only=True)
+            opened = True
+        except Exception:  # noqa: BLE001
+            return None
+    try:
+        return con.execute(f"SELECT {cols} FROM research_queue").df()
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if opened:
+            try:
+                con.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _scan_existing_queue(cfg: dict, dry_run: bool, queue: ResearchQueue | None) -> tuple[set, set, ResearchQueue | None]:
+    """读取既有队列的 candidate_id 与参数签名（去重用）。
+
+    dry_run 且库不存在时不创建任何文件/目录；库存在时只读查询（不改动队列文件）。
+    """
+    ids: set[str] = set()
+    sigs: set[str] = set()
+    if queue is not None:
+        df = queue.list()
+        own = queue
+    elif dry_run:
+        df = _scan_read_queue_df(cfg, "candidate_id, filter_params")
+        if df is None:
+            return ids, sigs, None
+        own = None
+    else:
+        p = Path(cfg.get("_root", ".")) / "data" / "research" / "research.duckdb"
+        if not p.exists():
+            return ids, sigs, None
+        own = ResearchQueue(cfg)
+        df = own.list()
+    for _, r in df.iterrows():
+        ids.add(str(r.get("candidate_id", "")))
+        fp = r.get("filter_params")
+        if isinstance(fp, str) and fp.strip():
+            sigs.add(fp.strip())
+    return ids, sigs, own
+
+
+def _scan_week_used(cfg: dict, week: str, queue: ResearchQueue | None, dry_run: bool) -> int:
+    if queue is not None:
+        return int(queue.count_week(week))
+    df = _scan_read_queue_df(cfg, "week")
+    if df is None or len(df) == 0:
+        return 0
+    return int(df["week"].astype(str).eq(str(week)).sum())
+
+
+def _daily_for_scan(cfg: dict, daily: pd.DataFrame | None, offline: bool, dry_run: bool) -> pd.DataFrame:
+    if daily is not None:
+        d = daily.copy()
+    else:
+        from liang.data import store
+        d = store.read_daily(cfg)
+        if len(d) == 0:
+            from liang.data import sources
+            d = sources.make_synthetic_daily(n_stocks=40, n_days=420, seed=42)
+            if not dry_run:
+                store.write_daily(d, cfg)
+    d["date"] = pd.to_datetime(d["date"]).dt.normalize()
+    d["code"] = d["code"].astype(str).str.zfill(6)
+    return d
+
+
+def run_parameter_scan(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = False,
+                       param_grid: dict | list | None = None, dry_run: bool = False,
+                       top_n: int = 5, now=None, start: str | None = None, end: str | None = None,
+                       max_combos: int = 500, sort_by: str = "excess_annual",
+                       thresholds: dict | None = None, queue: ResearchQueue | None = None) -> dict:
+    """批量参数曲面探索：向量化扫描 → top_n 组合预注册入队 → 追加实验记录/扫描报告。
+
+    - 遵守 ``research.max_new_candidates_per_week`` 与 ``research.daily_time_limit_min``；
+    - ``dry_run=True`` 不写队列、不写实验记录/注册表、不写日报/报告，只返回预览结果；
+    - 绝不自动修改在线策略或触发真实交易。
+    """
+    t0 = _time.time()
+    p = research_params(cfg)
+    ts = pd.Timestamp(now) if now is not None else pd.Timestamp.now()
+    wk = week_tag(ts)
+    top_n = max(0, int(top_n))
+    grid = param_grid if param_grid is not None else DEFAULT_SCAN_GRID
+
+    ps = _load_parameter_scan()
+    d = _daily_for_scan(cfg, daily, offline, dry_run=dry_run)
+    if dry_run:
+        # dry_run 不触碰辅助数据目录（get_benchmark 可能在缺失时落盘合成的指数数据）
+        dd = d.copy()
+        dd["date"] = pd.to_datetime(dd["date"]).dt.normalize()
+        close = dd.pivot_table(index="date", columns="code", values="close").sort_index()
+        rel = close / close.bfill().iloc[0]
+        bench = rel.mean(axis=1) * 1000.0
+        bench.name = "equal_weight_proxy"
+    else:
+        bench = B.get_benchmark(cfg, d)
+    scan_df = ps.scan_parameter_grid(
+        d, grid, cfg=cfg, start=start, end=end, benchmark=bench,
+        max_combos=int(max_combos), sort_by=sort_by,
+    )
+    metric_cols = set(ps.METRIC_COLS)
+    param_cols = [c for c in scan_df.columns if c not in metric_cols]
+    selected = scan_df.head(top_n).reset_index(drop=True) if top_n > 0 else scan_df.iloc[0:0].copy()
+
+    q = queue
+    own_q = False
+    try:
+        if not dry_run and q is None:
+            q = ResearchQueue(cfg)
+            own_q = True
+        existing_ids, existing_sigs, _tmp_q = _scan_existing_queue(cfg, dry_run, q)
+        if _tmp_q is not None and q is None:
+            q = _tmp_q
+            own_q = True
+        week_used = int(q.count_week(wk)) if q is not None else _scan_week_used(cfg, wk, None, dry_run)
+        quota_before = max(0, int(p["max_new_candidates_per_week"]) - week_used)
+        quota = quota_before
+        limit_min = float(p["daily_time_limit_min"])
+
+        threshold_cfg = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
+        metric_target = (f"oos_ic>={threshold_cfg['min_oos_ic']} 且 样本外年化超额>={threshold_cfg['min_excess']:.0%} "
+                         f"且 最大回撤<={threshold_cfg['max_drawdown']:.0%}")
+        skipped: list[dict] = []
+        enqueued = 0
+        planned = 0  # 已占用本周配额的候选数（dry_run 时=预计入队数，不落库）
+        preview: list[dict] = []
+        log_rows: list[dict] = []
+        stopped_reason: str | None = None
+
+        # 未入选 top_n 的组合：记录淘汰原因（最多 50 条，避免超大网格把返回值撑爆）
+        n_not_selected = int(max(0, len(scan_df) - len(selected)))
+        for i in range(len(selected), min(len(scan_df), len(selected) + SCAN_MAX_REPORT_SKIPPED)):
+            r = scan_df.iloc[i]
+            skipped.append({"params": {c: _scan_py(r[c]) for c in param_cols},
+                            "reason": f"未进入 top_n={top_n}（排序第 {i + 1}/{len(scan_df)}，{sort_by}={float(r[sort_by]):.4f}）"})
+
+        for idx in range(len(selected)):
+            r = selected.iloc[idx]
+            params = {c: _scan_py(r[c]) for c in param_cols}
+            sig = _scan_params_sig(params)
+            cid = _scan_candidate_id(wk, params)
+            label = _scan_params_label(params)
+            if _time.time() - t0 > limit_min * 60.0:
+                stopped_reason = f"到达每日研究时长上限 {limit_min} 分钟（已处理 {idx} 个入选组合）"
+                skipped.append({"params": params, "reason": stopped_reason})
+                continue
+            if planned >= quota:
+                skipped.append({"params": params,
+                                "reason": f"每周新候选上限 {p['max_new_candidates_per_week']} 已达（本周已登记 {week_used + planned}）"})
+                continue
+            if cid in existing_ids or sig in existing_sigs:
+                skipped.append({"params": params, "reason": f"重复：参数组合已预注册（candidate_id={cid}）"})
+                continue
+
+            metrics = {c: float(r[c]) for c in sorted(metric_cols) if c in r.index and pd.notna(r[c])}
+            hyp = (f"向量化参数扫描入选：{label} 在 {sort_by}={float(r[sort_by]):.4f} 排序前列，"
+                   f"预期样本外获得正年化超额且回撤可控")
+            cand = {
+                "candidate_id": cid,
+                "created_at": ts.isoformat(timespec="seconds"),
+                "week": wk,
+                "hypothesis": hyp,
+                "factors": {"names": ["scan_param"], "weights": [1.0], "expr": f"scan {label}",
+                            "params": params, "scan_metrics": metrics},
+                "applicable_regime": "all",
+                "invalidation_rule": f"滚动60日超额<0 或 IC 连续2期为负 或 回撤超限（参数 {label}）",
+                "metric_target": metric_target,
+                "signal_mode": "rebalance",
+                "filter_params": params,
+            }
+            row_log = {
+                "date": ts.strftime("%Y-%m-%d"), "candidate_id": cid, "hypothesis": hyp,
+                "factors": f"scan:{label}",
+                "ins_ic": metrics.get("ins_ic"), "oos_ic": metrics.get("oos_ic"),
+                "excess_annual": metrics.get("excess_annual"), "max_drawdown": metrics.get("max_drawdown"),
+                "verdict": "enqueued", "promoted": "",
+            }
+            if dry_run:
+                preview.append({"candidate_id": cid, "params": params, "metrics": metrics,
+                                "hypothesis": hyp, "status": "preview"})
+                planned += 1
+                continue
+            try:
+                q.pre_register(cand)
+            except ValueError as e:
+                skipped.append({"params": params, "reason": f"预注册被拒绝：{e}"})
+                continue
+            planned += 1
+            enqueued += 1
+            log_rows.append(row_log)
+
+        log_path = None
+        report_path = None
+        if not dry_run:
+            if log_rows:
+                lp = append_experiment_log(cfg, log_rows)
+                log_path = str(lp) if lp else None
+            dm = d["date"]
+            if start is not None:
+                dm = dm[dm >= pd.Timestamp(start).normalize()]
+            if end is not None:
+                dm = dm[dm <= pd.Timestamp(end).normalize()]
+            data_start = dm.min().strftime("%Y-%m-%d") if len(dm) else None
+            data_end = dm.max().strftime("%Y-%m-%d") if len(dm) else None
+            report_path = ps.write_scan_report(
+                scan_df, cfg=cfg, tag=ts.strftime("%Y%m%d"),
+                meta={"data_start": data_start, "data_end": data_end, "sort_by": sort_by,
+                      "param_grid": grid, "top_n": top_n, "n_enqueued": enqueued,
+                      "n_rows": int(len(scan_df))},
+            )
+        return {
+            "week": wk, "dry_run": bool(dry_run), "param_grid": grid,
+            "sort_by": sort_by, "top_n": top_n,
+            "scan_results": scan_df, "selected": selected,
+            "n_enqueued": int(enqueued), "n_preview": int(len(preview)),
+            "n_skipped": int(len(skipped)),
+            "n_not_selected": int(n_not_selected), "skipped": skipped,
+            "preview": preview,
+            "quota_before": int(quota_before), "quota_left": int(max(0, quota - planned)),
+            "stopped_reason": stopped_reason,
+            "report_path": report_path, "log_path": log_path,
+            "scanned_at": ts.isoformat(timespec="seconds"),
+        }
+    finally:
+        if own_q and q is not None:
+            q.close()
+
+
+# ---------------------------------------------------------------------------
 # CLI: liang research run --weekly|--monthly [--dry-run]
 # ---------------------------------------------------------------------------
 def cmd_research(args) -> int:
@@ -768,5 +1083,55 @@ def cmd_research(args) -> int:
     return 0
 
 
+def cmd_research_scan(args) -> int:
+    """CLI: ``liang research scan [--grid PATH] [--offline] [--dry-run] [--top-n N] [--start] [--end]``。"""
+    cfg = args.cfg
+    offline = bool(getattr(args, "offline", False))
+    dry = bool(getattr(args, "dry_run", False))
+    top_n = int(getattr(args, "top_n", 5) or 5)
+    max_combos = int(getattr(args, "max_combos", 500) or 500)
+    grid = None
+    gp = getattr(args, "grid", None)
+    if gp:
+        p = Path(gp)
+        if not p.is_absolute():
+            cand = Path(cfg.get("_root", ".")) / p
+            p = cand if cand.exists() else p
+        try:
+            grid = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            print(f"[research scan] 读取参数网格失败：{p}：{e}", file=sys.stderr)
+            return 2
+    try:
+        out = run_parameter_scan(
+            cfg, offline=offline, param_grid=grid, dry_run=dry, top_n=top_n,
+            start=getattr(args, "start", None), end=getattr(args, "end", None),
+            max_combos=max_combos,
+        )
+    except ValueError as e:
+        print(f"[research scan] 参数/样本错误：{e}", file=sys.stderr)
+        return 2
+    df = out["scan_results"]
+    tag = "（dry-run）" if dry else ""
+    print(f"[research scan{tag}] 参数组合 {len(df)} 个（排序 {out['sort_by']}）；"
+          f"入选 {len(out['selected'])}，入队 {out['n_enqueued']}，预览 {out.get('n_preview', 0)}，跳过 {out['n_skipped']}")
+    if len(df):
+        best = df.iloc[0].to_dict()
+        keys = [c for c in df.columns if c in ("top_k", "rebalance_days", "cost_bps", "total_return",
+                                               "annual_return", "excess_annual", "max_drawdown", "sharpe")]
+        print("  最佳组合：" + "，".join(f"{k}={best[k]:.4f}" if isinstance(best[k], float) else f"{k}={best[k]}"
+                                     for k in keys))
+    for s in (out.get("skipped") or [])[:5]:
+        print(f"  - 跳过：{s.get('reason', '')}（{_scan_params_label(s.get('params') or {})}）")
+    if out.get("stopped_reason"):
+        print(f"  提前停止：{out['stopped_reason']}")
+    rp = out.get("report_path") or {}
+    if rp:
+        print(f"  扫描报告：{rp.get('csv')} / {rp.get('md')}")
+    if out.get("log_path"):
+        print(f"  实验记录已追加：{out['log_path']}")
+    return 0
+
+
 if __name__ == "__main__":  # pragma: no cover
-    print("请通过 `liang research run --weekly|--monthly` 调用")
+    print("请通过 `liang research run --weekly|--monthly` 或 `liang research scan` 调用")

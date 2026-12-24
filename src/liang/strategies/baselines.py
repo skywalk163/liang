@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import pandas as pd
 from .. import config as _config
 from ..backtest import engine as _engine
 from ..backtest import report as _report
-from ..data import auxdata, store
+from ..data import auxdata, pit, store
 from ..factors import evaluate as _eval
 from ..factors import expr as _expr
 from ..factors import labels as _labels
@@ -172,20 +173,37 @@ def get_benchmark(cfg: dict, daily: pd.DataFrame) -> pd.Series:
 
 
 def _pool_or_default(cfg: dict, daily: pd.DataFrame):
-    """有 aux 股票池就用 aux；没有（离线合成数据）就退回「全市场 = 核心池」的静态池。"""
-    latest = str(pd.to_datetime(daily["date"]).max())[:10]
+    """默认返回 None：由引擎按每个交易日做严格 PIT as-of 查询（不缓成单一最新池）。
+
+    只有本地完全没有任何 PIT 历史成分快照、且无法离线合成时（例如调用方只传内存日线、
+    未落盘），才退回显式标注为「非 PIT」的全市场静态池，并打 warning；绝不把最新一期
+    快照回填历史，也不静默绕过 PIT。
+    """
+    snap = None
     try:
-        pf = auxdata.get_pool_flags(cfg, latest)
-        if pf is not None and len(pf) > 0 and bool((pf["is_core"] | pf["is_ext"]).any()):
-            return None
+        snap = pit.read_snapshots(cfg)
     except Exception:  # noqa: BLE001
-        pass
+        snap = None
+    if snap is None or len(snap) == 0:
+        try:
+            auxdata.sync_constituents(cfg, offline=True, force=False)
+            snap = pit.read_snapshots(cfg)
+        except Exception:  # noqa: BLE001
+            snap = None
+    if snap is not None and len(snap) > 0:
+        return None
+    warnings.warn(
+        "未找到可用的 PIT 历史成分快照：回测股票池降级为全市场静态池（非 PIT，仅演示用）；"
+        "请先构建多期成分快照（liang data sync/aux 或 pit.write_snapshots）",
+        UserWarning, stacklevel=2)
     d = daily.copy()
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
     dates = sorted(d["date"].unique())
     codes = sorted(d["code"].astype(str).str.zfill(6).unique())
-    return pd.DataFrame({"date": dates[0], "code": codes, "is_core": True, "is_ext": False,
+    pool = pd.DataFrame({"date": dates[0], "code": codes, "is_core": True, "is_ext": False,
                          "is_paused": False, "is_st": False})
+    pool.attrs["pit"] = "fallback_static_non_pit"
+    return pool
 
 
 def run_backtest(cfg: dict, daily: pd.DataFrame, score_fn, strategy_id: str = "s1",
@@ -204,6 +222,11 @@ def run_backtest(cfg: dict, daily: pd.DataFrame, score_fn, strategy_id: str = "s
         kw["rebalance_days"] = rebalance_days
     res = eng.run(score_fn, start=start, end=end, initial_cash=initial_cash,
                   strategy_id=strategy_id, **kw)
+    pm = getattr(res, "pit_meta", {}) or {}
+    if pm.get("mode") == "pit_per_date" and pm.get("missing_status"):
+        warnings.warn("回测期间 PIT 股票池存在缺失日期（" + str(pm.get("missing_dates"))
+                      + " 日）：" + "；".join(str(v) for v in pm["missing_status"].values()),
+                      UserWarning, stacklevel=2)
     rp: Path | None = None
     if report:
         rp = _report.build_report(res, title=title or f"{strategy_id} 回测报告", strategy=strategy_id,
@@ -281,8 +304,24 @@ def cmd_backtest_strategy(cfg: dict, args) -> int:
     out = getattr(args, "output", None)
     out_path = Path(out) if out and out.lower().endswith(".html") else None
 
+    def _print_pit(res_obj) -> None:
+        pm = getattr(res_obj, "pit_meta", {}) or {}
+        if not pm:
+            return
+        if pm.get("mode") == "pit_per_date":
+            if pm.get("pit_enabled"):
+                print(f"[liang] PIT 股票池（逐日严格 as-of）：{pm.get('pit_dates')} 日，"
+                      f"快照日 {pm.get('snapshot_dates_used')}")
+            else:
+                ms = pm.get("missing_status") or {}
+                print(f"[liang] ⚠ PIT 股票池缺失 {pm.get('missing_dates')} 日：" + "；".join(str(v) for v in ms.values()))
+        elif pm.get("mode") == "fallback_static_non_pit":
+            print("[liang] ⚠ 未找到 PIT 历史成分快照：股票池降级为全市场静态池（非 PIT，仅演示）")
+
     if strategy == "s1":
         r = run_s1(cfg, daily, benchmark=bench, start=start, end=end, initial_cash=capital, report=True)
+        if r:
+            _print_pit(next(iter(r.values()))["result"])
         for nm, d in r.items():
             s = d["summary"]
             print(f"[liang] S1 {nm}：期末 {s['final_equity']:.2f} 元，总收益 {s['total_return']:.2%}，"
@@ -293,6 +332,7 @@ def cmd_backtest_strategy(cfg: dict, args) -> int:
         eq = str(getattr(args, "weighting", "") or "").lower() == "equal"
         d = run_s2(cfg, daily, equal_weight=eq, benchmark=bench, start=start, end=end,
                    initial_cash=capital, report=True)
+        _print_pit(d["result"])
         s = d["summary"]
         print(f"[liang] S2：期末 {s['final_equity']:.2f} 元，总收益 {s['total_return']:.2%}，"
               f"年化 {s['annual_return']:.2%}，超额 {s['excess_annual']:.2%}，回撤 {s['max_drawdown']:.2%}，"

@@ -2,7 +2,7 @@
 
 子命令清单（任务书 §2）：
   data sync | data aux | factor run | train | backtest | signal | paper | fill | report
-  strategies list|show | research run | auto daily|weekly|monthly
+  strategies list|show | research run|scan | auto daily|weekly|monthly
 每个子命令的实际实现放在各自模块中（按 "module:function" 懒加载），
 这样 CLI 骨架先立起来，各里程碑逐步补齐实现。
 """
@@ -30,6 +30,7 @@ HANDLERS = {
     "report": "liang.reports:cmd_report",
     "strategies": "liang.strategies.lifecycle:cmd_strategies",
     "research.run": "research/pipeline.py:cmd_research",
+    "research.scan": "research/pipeline.py:cmd_research_scan",
     "auto": "liang.auto:cmd_auto",
 }
 
@@ -139,6 +140,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     _add_common(s, with_date=False)
 
+    s = sr.add_parser("scan", help="向量化参数网格扫描（批量参数曲面探索，top 组合预注册入队）")
+    s.add_argument("--grid", default=None, help="参数网格 JSON 文件（dict of lists 或 list[dict]；省略用内置默认小网格）")
+    s.add_argument("--dry-run", action="store_true", help="只返回预览：不写队列/实验记录/报告")
+    s.add_argument("--top-n", dest="top_n", type=int, default=5, help="取排序前 N 个组合尝试入队（默认 5）")
+    s.add_argument("--start", default=None, help="评估区间起始日 YYYY-MM-DD（含）")
+    s.add_argument("--end", default=None, help="评估区间结束日 YYYY-MM-DD（含）")
+    s.add_argument("--max-combos", dest="max_combos", type=int, default=500, help="最大参数组合数保护（默认 500）")
+    _add_common(s, with_date=False)
+
     # auto
     pa = sub.add_parser("auto", help="无人值守全自动模拟交易闭环")
     sa = pa.add_subparsers(dest="action", required=True)
@@ -177,7 +187,7 @@ def resolve_action(args: argparse.Namespace) -> str:
     if cmd == "factor":
         return "factor.run"
     if cmd == "research":
-        return "research.run"
+        return f"research.{args.action}"
     return cmd
 
 

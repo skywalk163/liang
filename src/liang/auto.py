@@ -19,6 +19,7 @@ import pandas as pd
 
 from . import alerts as AL
 from .config import outputs_dir, repo_root
+from .data import auxdata, pit
 from .paper import broker_sim as BS
 from .paper import consistency_audit as CA
 from .paper import reconcile as RC
@@ -196,6 +197,23 @@ def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFram
         for e in rg["events"][:10]:
             L.append(f"  - {e.get('component')}: {e.get('from')} → {e.get('to')}")
     L.append("")
+    pu = res.get("pit_universe") or {}
+    L.append("## PIT 股票池")
+    L.append("")
+    if pu.get("enabled"):
+        L.append(f"- 使用快照日：{pu.get('snapshot_date')}（快照期 {len(pu.get('snapshot_dates') or [])}）；"
+                 f"成分 {pu.get('universe_n', 0)} 只，核心池 {pu.get('core_n', 0)} 只，补充池 {pu.get('ext_n', 0)} 只，"
+                 f"可交易 {pu.get('tradable_n', 0)} 只")
+        ch = pu.get("changes")
+        if ch:
+            L.append(f"- 最近一期变更（{ch.get('from')} → {ch.get('to')}）：新增 {ch.get('added_n')} 只，"
+                     f"剔除 {ch.get('removed_n')} 只，保留 {ch.get('kept_n')} 只，换手 {ch.get('turnover')}")
+        for w in pu.get("warnings") or []:
+            L.append(f"- ⚠ {w}")
+    else:
+        L.append(f"- 未启用 PIT 过滤（status={pu.get('status')}）：{'；'.join(pu.get('warnings') or ['无快照'])}")
+        L.append("- 已安全降级为当日可交易全集；信号 reason 中已标注降级。")
+    L.append("")
     tw = res.get("target_weights") or {}
     L.append("## 目标权重（在线策略 × 状态矩阵）")
     L.append("")
@@ -223,6 +241,21 @@ def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFram
     L.append("")
     L.append(f"- {ds} 生成信号 {sg.get('n', 0)} 条（买 {sg.get('buys', 0)} / 卖 {sg.get('sells', 0)} / 持有 {sg.get('holds', 0)}），"
              f"csv={sg.get('csv', '—')}")
+    L.append("")
+    mf = res.get("meta_filter") or {}
+    L.append("## 元标签信号滤波")
+    L.append("")
+    if mf.get("enabled"):
+        status = "降级（保留原信号）" if mf.get("degraded") else "已启用"
+        L.append(f"- 状态：{status}；阈值 {mf.get('threshold', '—')}；veto_gate={mf.get('veto_gate', '—')}；原因：{mf.get('reason', '—')}")
+        L.append(f"- 输入 {mf.get('n_input', 0)} 条（买 {mf.get('n_buy', 0)}）；已打分 {mf.get('n_scored', 0)}；"
+                 f"保留 {mf.get('n_kept', 0)}；过滤 {mf.get('n_filtered', 0)}（买入 {mf.get('n_filtered_buy', 0)}）；"
+                 f"降级放行 {mf.get('n_degraded', 0)}")
+        if mf.get("n_train") is not None or mf.get("prob_mean") is not None:
+            L.append(f"- 最近训练样本 {mf.get('n_train', '—')}；重训日 {mf.get('retrain_date') or '—'}；"
+                     f"概率 min/mean/max = {mf.get('prob_min', '—')} / {mf.get('prob_mean', '—')} / {mf.get('prob_max', '—')}")
+    else:
+        L.append(f"- 未启用：{mf.get('reason', 'signal_engine.meta_label.enabled=false')}")
     L.append("")
     pp = res.get("paper") or {}
     L.append("## 虚拟撮合与台账")
@@ -270,12 +303,58 @@ def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFram
     return p
 
 
+
+def _pit_universe_info(cfg: dict, trunc: pd.DataFrame, ts: pd.Timestamp) -> dict:
+    """当日 PIT 股票池摘要（用于 auto out / 日报；不修改 stages 契约）。"""
+    info: dict = {"enabled": False, "status": "unavailable", "snapshot_date": None,
+                  "snapshot_dates": [], "universe_n": 0, "core_n": 0, "ext_n": 0,
+                  "tradable_n": 0, "changes": None, "warnings": []}
+    try:
+        q = pit.query_constituents(cfg, ts)
+    except Exception as e:  # noqa: BLE001
+        q = {"status": "error", "codes": [], "warning": f"PIT 查询异常：{e}"}
+    st = str(q.get("status") or "unavailable")
+    if st != "ok" or not q.get("codes"):
+        info["status"] = st
+        w = str(q.get("warning") or f"PIT 成分快照不可用（{st}）")
+        if w:
+            info["warnings"].append(w)
+        return info
+    info.update(enabled=True, status="ok", snapshot_date=q.get("snapshot_date"),
+                snapshot_dates=list(q.get("snapshot_dates") or []),
+                universe_n=len(q.get("codes") or []))
+    try:
+        pf = auxdata.compute_pool_flags(cfg, str(ts.date()), daily=trunc)
+        if pf is not None and len(pf):
+            core = pf["is_core"].astype(bool)
+            ext = pf["is_ext"].astype(bool)
+            ok = (~pf["is_paused"].astype(bool)) & (~pf["is_st"].astype(bool)) & (core | ext)
+            info.update(core_n=int(core.sum()), ext_n=int(ext.sum()), tradable_n=int(ok.sum()))
+            if int(ok.sum()) == 0:
+                info["warnings"].append("PIT 快照存在但当日可交易股票池为空（不静默放行）")
+        else:
+            info["warnings"].append("PIT 股票池计算为空（无行情/状态数据）")
+    except Exception as e:  # noqa: BLE001
+        info["warnings"].append(f"PIT 股票池计算失败：{e}")
+    try:
+        dates = [d for d in pit.snapshot_dates(cfg) if pd.Timestamp(d) <= ts]
+        if len(dates) >= 2:
+            ch = pit.snapshot_changes(cfg, dates[-2], dates[-1])
+            if ch.get("status") == "ok":
+                info["changes"] = {"from": ch.get("snapshot_from"), "to": ch.get("snapshot_to"),
+                                   "added_n": ch.get("added_n"), "removed_n": ch.get("removed_n"),
+                                   "kept_n": ch.get("kept_n"), "turnover": ch.get("turnover")}
+    except Exception as e:  # noqa: BLE001
+        info["warnings"].append(f"成分变更统计失败：{e}")
+    return info
+
+
 def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False,
               daily: pd.DataFrame | None = None, write_report: bool = True) -> dict:
     """每日盘后无人值守闭环。返回结果 dict（含各阶段状态、信号、撮合、报表路径、告警）。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "regime": {}, "target_weights": {},
-                 "weights_info": {}, "signal": {}, "paper": {}, "forward_verdict": {}, "lifecycle": pd.DataFrame(),
-                 "report_path": None, "alerts": [], "markers": [], "ok": True}
+"weights_info": {}, "pit_universe": {}, "signal": {}, "meta_filter": {}, "paper": {}, "forward_verdict": {},
+                 "lifecycle": pd.DataFrame(), "report_path": None, "alerts": [], "markers": [], "ok": True}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_DAILY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
@@ -300,6 +379,19 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
     out["stages"]["sync"] = {"ok": True, "note": f"数据 {len(trunc)} 行 / {trunc['code'].nunique()} 只股票 / {trunc['date'].nunique()} 个交易日"}
     if len(d) and trunc["date"].max() < pd.Timestamp(d["date"].max()):
         out["stages"]["sync"]["note"] += f"（注意：目标日 {ds} 早于本地最新数据日）"
+
+    # 1.5) PIT 股票池摘要（记录当前成分快照日期、池数量/变更或缺失警告）
+    pu = _pit_universe_info(cfg, trunc, ts)
+    out["pit_universe"] = pu
+    if not pu.get("enabled"):
+        if "PIT_UNAVAILABLE" not in out["markers"]:
+            out["markers"].append("PIT_UNAVAILABLE")
+        msg = f"{ds} PIT 股票池不可用（{pu.get('status')}）：{'；'.join(pu.get('warnings') or [])}"
+        _alert("warn", "pit", msg[:300])
+    elif pu.get("tradable_n", 0) == 0:
+        if "PIT_POOL_EMPTY" not in out["markers"]:
+            out["markers"].append("PIT_POOL_EMPTY")
+        _alert("warn", "pit", f"{ds} PIT 股票池为空：核心 {pu.get('core_n', 0)} / 补充 {pu.get('ext_n', 0)}")
 
     # 2) 算因子（S1 三因子复合打分，因果截断 ≤ ts）
     score_fn = SIG.default_score_fn(cfg, trunc)
@@ -369,13 +461,25 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
         holdings = L.get_positions(prev_acc["date"]) if prev_acc is not None else None
         sid_tag = "auto:" + "+".join(f"{k}={float(v):.2f}" for k, v in sorted(out["target_weights"].items()) if float(v) > 0) \
             if out["target_weights"] else "auto"
-        sig = SIG.generate_signal(cfg, trunc, ts, scores=scores, holdings=holdings, strategy_id=sid_tag[:120])
+        meta_state: dict = {}
+        sig = SIG.generate_signal(cfg, trunc, ts, scores=scores, holdings=holdings,
+                                  strategy_id=sid_tag[:120], meta_state=meta_state)
+        out["meta_filter"] = dict(meta_state or {})
         paths = SIG.write_signal(sig, cfg, ts)
         out["signal"] = {"n": int(len(sig)), "buys": int((sig["action"] == "买").sum()) if len(sig) else 0,
                          "sells": int((sig["action"] == "卖").sum()) if len(sig) else 0,
                          "holds": int((sig["action"] == "持有").sum()) if len(sig) else 0,
                          "csv": paths.get("csv"), "md": paths.get("md")}
-        out["stages"]["signal"] = {"ok": True, "note": f"{len(sig)} 条（买 {out['signal']['buys']} / 卖 {out['signal']['sells']}）"}
+        _mf = out["meta_filter"]
+        _mf_note = ""
+        if _mf.get("enabled"):
+            if _mf.get("degraded"):
+                if "META_FILTER_DEGRADED" not in out["markers"]:
+                    out["markers"].append("META_FILTER_DEGRADED")
+                _alert("warn", "meta_filter", f"{ds} 元标签滤波降级（保留原信号）：{_mf.get('reason', '')}")
+            _mf_note = f"；元标签过滤买入 {_mf.get('n_filtered_buy', 0)} 条（阈值 {_mf.get('threshold')}）"
+        out["stages"]["signal"] = {"ok": True,
+                                   "note": f"{len(sig)} 条（买 {out['signal']['buys']} / 卖 {out['signal']['sells']}）{_mf_note}"}
         if len(sig) == 0:
             out["markers"].append("SIGNAL_EMPTY")
             _alert("warn", "signal", f"{ds} 盘后信号为空")
@@ -384,6 +488,18 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
         out["markers"].append("SIGNAL_FAILED")
         out["ok"] = False
         _alert("error", "signal", f"盘后信号生成失败：{e}")
+        # 元标签开启但信号阶段整体失败：标记降级/告警，不阻断后续闭环节点
+        try:
+            _en = bool((((cfg.get("signal_engine") or {}).get("meta_label") or {}) or {}).get("enabled", False))
+        except Exception:  # noqa: BLE001
+            _en = False
+        if not out.get("meta_filter"):
+            out["meta_filter"] = {"enabled": _en, "degraded": _en,
+                                  "reason": ("信号生成失败，元标签未执行，安全降级" if _en
+                                             else "未启用（signal_engine.meta_label.enabled=false）")}
+        if _en and "META_FILTER_DEGRADED" not in out["markers"]:
+            out["markers"].append("META_FILTER_DEGRADED")
+            _alert("warn", "meta_filter", f"{ds} 信号生成失败，元标签滤波降级")
 
     # 7) 虚拟账户按 T+1 开盘自动撮合（当日开盘价，用上一交易日盘后信号）
     try:
@@ -798,6 +914,12 @@ def cmd_auto(args) -> int:
         pp = res.get("paper") or {}
         print(f"  信号 {sg.get('n', 0)} 条（买 {sg.get('buys', 0)}/卖 {sg.get('sells', 0)}）；"
               f"撮合：{'跳过' if pp.get('skipped') else ('MISSED ' + str(pp.get('error')) if pp.get('error') else str(pp.get('trades', 0)) + ' 笔')}")
+        pu = res.get("pit_universe") or {}
+        if pu.get("enabled"):
+            print(f"  PIT 股票池：快照 {pu.get('snapshot_date')}，成分 {pu.get('universe_n', 0)} 只，"
+                  f"可交易 {pu.get('tradable_n', 0)} 只")
+        elif pu:
+            print(f"  ⚠ PIT 股票池不可用（{pu.get('status')}）：{'；'.join(pu.get('warnings') or [])}")
         if res.get("markers"):
             print("  标记：" + ", ".join(res["markers"]))
         if res.get("report_path"):
