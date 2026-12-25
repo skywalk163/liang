@@ -135,11 +135,36 @@ $py -m liang auto monthly --dry-run --offline
 | `liang train [--quick] [--offline]` | LightGBM walk-forward 训练与预测 `outputs/pred/` |
 | `liang backtest --strategy s1\|lgbm [--start --end] [--offline]` | 成本后回测，输出 `outputs/reports/backtest_*.html` |
 | `liang report --paper\|--weekly\|--monthly [--offline]` | 生成模拟盘/周度/月度报告 |
+| `liang data pit-import --file PATH [--source manual]` | 导入本地真实历史指数成分快照（CSV/Parquet，列 `date,index_code,code`），记录来源且不覆盖真实期 |
 | `liang auto daily\|weekly\|monthly [--dry-run] [--offline]` | 无人值守自动闭环（推荐入口） |
-| `liang research run --weekly\|--monthly [--dry-run] [--offline]` | 自动研究流水线（候选生成/预注册/初筛/回测/评审/晋级） |
+| `liang research run --weekly\|--monthly [--dry-run] [--offline]` | 自动研究流水线（候选生成/预注册/初筛/回测/评审/晋级；含 paper→online 自动晋级） |
 | `liang research scan [--grid PATH] [--dry-run] [--offline] [--top-n N]` | 向量化参数网格扫描，top 组合按预注册入研究队列（支持 `--start/--end/--max-combos`） |
 | `liang strategies list\|show` | 查看策略注册表与生命周期状态 |
+| `python scripts/real_acceptance.py --dry-run --home .` | 真实数据验收编排/证据收集；默认拒绝 synthetic 冒充真实验收 |
+| `python scripts/research_bootstrap.py --dry-run --home .` | 研究到上线端到端演练（默认只读预览；`--execute` 需真实数据） |
 | 全局参数 `--home <dir>` / `--config <yaml>` | 重定向项目根与配置（零环境验收用 `--home`） |
+
+## v0.5 真实数据底座与研究到上线（2026-12-25）
+
+本轮完成 T-1282 ~ T-1287 两个系列，重点把“PIT 代码正确”推进到“真实数据可验收、研究可上线”：
+
+- **真实 PIT 成分快照**：`src/liang/data/pit.py` 支持本地 CSV/Parquet 导入（`liang data pit-import`）与逐期来源追踪（`index_constituents_sources`）；离线 `source=synthetic` 不会覆盖真实快照；联网 `sync_constituents` 在已有合成历史时仍会补充最新 `akshare` 真实快照。
+- **真实数据覆盖审计**：新增 `src/liang/data/real_audit.py`，审计日线/成分快照/来源/覆盖缺口与 `PIT_SYNTHETIC_ONLY` 等告警，并接入 `auto daily/weekly/monthly` 报告。
+- **真实数据验收**：新增 `scripts/real_acceptance.py`，默认拒绝 synthetic/unknown 数据进入“真实验收”；`--dry-run` 输出体检与命令计划，执行模式收集回测/测试证据到 `outputs/reports/real_acceptance_*.json/.md`，不直接改写总验收报告。
+- **策略规格与在线打分**：`strategy_specs` 保存候选因子规格；`strategies/scoring.py` 按在线策略权重组合打分，`paper/signals.py` 优先路由在线组合，无在线/降级时保持原 S1 三因子不变。
+- **paper → online 自动晋级**：`strategies/lifecycle.py` 增加交易观察期、压力区间覆盖、与在线相关性、在线数上限的自动审核与晋级留痕；`research run --monthly` 接入并返回 `paper_promoted/paper_rows`。
+- **端到端演练**：新增 `scripts/research_bootstrap.py`，串联数据体检 → 周度研究 → 月度评审/自动晋级 → 收盘闭环绕回核验（online 数、`target_weights` 是否 fallback、scoring 路由），输出 `outputs/reports/research_bootstrap_*.json/.md`。
+
+```powershell
+# 导入本地真实历史成分快照（CSV/Parquet，列 date,index_code,code）
+& $py -m liang data pit-import --file data/ref/real_constituents.csv --source manual
+# 真实数据验收（dry-run 只体检；默认拒绝 synthetic 冒充真实验收）
+& $py scripts\real_acceptance.py --dry-run --home .
+# 研究到上线演练（默认只读预览；--execute 需真实数据，synthetic 会被拒绝）
+& $py scripts\research_bootstrap.py --dry-run --home .
+```
+
+> 未导入真实历史成分快照前，本地 `data/ref/index_constituents.parquet` 仍是 `source=synthetic` 的多期演示快照；`real_acceptance.py` 会明确以 `REAL_DATA_REQUIRED` 阻断，`research_bootstrap.py --execute` 也会拒绝 synthetic，需先导入真实历史快照再执行真实验收与上线演练。
 
 ## 定时任务（Windows 任务计划程序）
 
@@ -175,29 +200,36 @@ liang/
 │   ├── 梁文锋投资思想.md   # 方法论来源整理
 │   ├── 实验记录.md         # 预注册账本 + 自动追加的 EXP 流水
 │   ├── 决策日志.md         # 规则层 ADR
-│   ├── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距；v0.4 增量验收见 §8）
+│   ├── 总验收报告.md       # T-17 最终验收报告（指标汇总 / KPI 对照 / 差距；v0.4 见 §8、v0.5 见 §9）
 │   ├── 跨平台与扩展接口.md # 路径/临时目录约定 + 另类数据与模型扩展接口用法
-│   ├── PIT与幸存者偏差.md   # 历史成分快照、严格 as-of、幸存者偏差审计与回测/信号/auto 接入
+│   ├── PIT与幸存者偏差.md   # 历史成分快照、严格 as-of、真实快照导入与来源追踪、审计及回测/信号/auto 接入
 │   ├── 风控规则模板.md     # 虚拟撮合单日笔数/单票集中度硬熔断配置与拒绝原因
 │   ├── 向量化参数扫描.md   # 参数曲面扫描 API、CLI research scan 与研究队列接入
-│   └── 元标签信号滤波接入.md # meta_label + regime gate 接入盘后信号/自动闭环与安全降级
+│   ├── 元标签信号滤波接入.md # meta_label + regime gate 接入盘后信号/自动闭环与安全降级
+│   ├── 数据覆盖审计.md     # 真实数据覆盖/PIT 来源 flags/warnings 与自动报告接入
+│   ├── 真实数据验收.md     # 真实/合成判定、real_acceptance 命令计划与报告边界
+│   ├── 策略规格与在线路由.md # strategy_specs schema、在线打分路由与回退语义
+│   ├── 策略晋级与上线.md   # paper→online 交易日观察期、压力/相关性门槛与冷启动规则
+│   └── 研究到上线演练.md   # research_bootstrap 端到端演练与真实数据启动流程
 ├── research/
-│   ├── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级
+│   ├── pipeline.py        # 自动研究流水线：候选生成、预注册、初筛、成本后回测、评审、周度挖掘、月度晋级与自动上线
 │   └── parameter_scan.py  # 向量化参数网格扫描（无未来函数、CSV/MD/JSON 报告）
 ├── src/liang/
 │   ├── cli.py / config.py / auto.py / alerts.py / reports.py
-│   ├── data/              # 行情源、同步、质检、辅助数据、基本面
+│   ├── data/              # 行情源、同步、质检、辅助数据、基础面、PIT 快照与 real_audit 覆盖审计
 │   ├── factors/           # 因子库/表达式/评价/标签
 │   ├── model/             # LightGBM walk-forward 训练与评价
 │   ├── backtest/          # 回测引擎、成本、指标、规则、报告、对账
 │   ├── portfolio/         # 组合构建、容量、压力测试、风险、子策略叠加
-│   ├── strategies/        # S1 基线、常青策略、生命周期状态机、策略注册表
+│   ├── strategies/        # S1 基线、常青策略、生命周期状态机、策略注册表、策略规格与在线打分路由
 │   ├── regime/            # 市场状态检测与 策略×状态矩阵
-│   └── paper/             # 盘后信号、虚拟撮合、虚拟台账、归因/对账
+│   └── paper/             # 盘后信号、虚拟撮合、虚拟台账、归因/对账、元标签滤波
 ├── scripts/
 │   ├── verify.py          # 统一测试入口（短 TMP/TEMP + PYTHONPATH）
+│   ├── real_acceptance.py # 真实数据验收编排/证据收集（默认拒绝 synthetic）
+│   ├── research_bootstrap.py # 研究到上线端到端演练
 │   └── install_tasks.ps1  # Windows 计划任务安装/预览/卸载
-├── tests/                 # 46 个测试文件（单元 + 无未来函数 + 端到端 test_e2e.py + v0.4 系列验收）
+├── tests/                 # 52 个测试文件（单元 + 无未来函数 + 端到端 + v0.4/v0.5 系列验收）
 └── outputs/               # 运行产物（不入库）：reports/、signals/、factors/、alerts/、pred/
 ```
 
@@ -208,6 +240,7 @@ liang/
 - [x] M0 → M8 实现完成（T-01 ~ T-22 全部合入；含 T-1211 DuckDB WAL 跨进程兼容修复）
 - [x] T-17 总验收报告已生成：[docs/总验收报告.md](docs/总验收报告.md)
 - [x] v0.4 可信度与效率升级（T-1254 ~ T-1259）完成：PIT 历史成分与幸存者偏差审计、虚拟执行风控规则模板、向量化参数扫描、元标签信号滤波接入；全量测试与文档收口完成（详见总验收报告 §8）
+- [x] v0.5 真实数据底座与研究到上线（T-1282 ~ T-1287）完成：真实 PIT 快照导入/来源追踪、真实数据覆盖审计与验收编排、策略规格在线打分路由、paper→online 自动晋级、研究到上线演练脚本；全量测试与文档收口完成（详见总验收报告 §9；当前本地真实历史成分仍待导入后执行真实验收）
 
 ## 文档
 
@@ -224,5 +257,10 @@ liang/
 | [docs/风控规则模板.md](docs/风控规则模板.md) | 虚拟撮合风控规则配置、拒绝原因码、卖出优先豁免与真实执行差距 |
 | [docs/向量化参数扫描.md](docs/向量化参数扫描.md) | 参数网格扫描 API、指标与成本假设、研究流水线/CLI 接入、性能边界 |
 | [docs/元标签信号滤波接入.md](docs/元标签信号滤波接入.md) | 元标签滤波配置、因果/PIT 保证、安全降级矩阵与自动闭环接入 |
+| [docs/数据覆盖审计.md](docs/数据覆盖审计.md) | 真实数据覆盖、PIT 来源 flags/warnings 与自动报告接入 |
+| [docs/真实数据验收.md](docs/真实数据验收.md) | 真实/合成判定口径、真实数据验收脚本与报告边界 |
+| [docs/策略规格与在线路由.md](docs/策略规格与在线路由.md) | 策略规格表、在线策略加权打分路由与回退语义 |
+| [docs/策略晋级与上线.md](docs/策略晋级与上线.md) | paper→online 自动晋级、观察期/压力/相关性门槛与审计 |
+| [docs/研究到上线演练.md](docs/研究到上线演练.md) | 研究到上线端到端演练脚本、真实数据启动与报告解读 |
 | [docs/前向判决与一致性审计.md](docs/前向判决与一致性审计.md) | 前向纸面测试统计判决、回测-模拟盘逐笔一致性审计与告警 |
 | [docs/Agentic研究接口.md](docs/Agentic研究接口.md) | 研究流水线 Agent/MCP 只读查询与受控研究工具接口 |

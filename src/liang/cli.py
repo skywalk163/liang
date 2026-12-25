@@ -21,6 +21,7 @@ from .config import load_config, repo_root
 HANDLERS = {
     "data.sync": "liang.data.sync:cmd_data_sync",
     "data.aux": "liang.data.auxdata:cmd_data_aux",
+    "data.pit-import": "liang.data.sync:cmd_data_pit_import",
     "factor.run": "liang.factors.library:cmd_factor_run",
     "train": "liang.model.lgbm:cmd_train",
     "backtest": "liang.backtest.engine:cmd_backtest",
@@ -71,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sd.add_parser("aux", help="只同步辅助数据（指数/成分/行业/状态/股票池标记）")
     _add_common(s)
+
+    s = sd.add_parser("pit-import", help="导入真实历史指数成分快照（CSV/Parquet：date,index_code,code）")
+    s.add_argument("--file", required=True, help="本地 CSV/Parquet 文件路径")
+    s.add_argument("--source", default="manual", help="来源标记（默认 manual；akshare/manual/real 视为真实来源）")
+    _add_common(s, with_date=False, with_offline=False)
 
     # factor
     pf = sub.add_parser("factor", help="因子：计算因子库并落盘")

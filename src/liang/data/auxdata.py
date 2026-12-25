@@ -166,32 +166,35 @@ def _offline_snapshot_history(cfg: dict, codes: list[str]) -> pd.DataFrame:
 def sync_constituents(cfg: dict, offline: bool = False, force: bool = False) -> pd.DataFrame:
     """指数成分快照（PIT 多期历史语义）。
 
-    * 已有快照且非 force：直接返回；
-    * ``offline=True``：基于本地日线跨度生成确定性的多期快照（起点/中间/最新，
-      成分有轮换，source=synthetic）；force 时整体重建；
-    * 联网：抓取的最新快照写入其真实抓取日期，按 upsert 追加，**不覆盖已有历史**；
-      抓取全失败时：已有快照则保留，否则回退离线合成历史。
+    * ``offline=True``：无快照时基于本地日线跨度生成确定性的多期合成快照（起点/中间/最新，
+      source=synthetic）；已有快照且非 force 保持不动；force 时重建合成期但**保留真实来源期**
+      （``pit.write_snapshots`` 的 synthetic 保护：不覆盖同 (date,index_code) 的真实快照）。
+    * ``offline=False``：即使已有合成历史也**不再 early-return**，总是尝试抓取当前真实成分；
+      成功后按当日 upsert 追加 ``source="akshare"`` 并保留全部历史；失败则保留既有快照
+      （不用合成覆盖真实），没有任何快照时才回退离线合成演示。
     """
-    have = store.read_aux(cfg, "index_constituents")
-    have_norm = pit.normalize_snapshots(have)
-    if len(have_norm) and not force:
-        return have_norm
-
-    d1 = store.latest_date(cfg) or str(pd.Timestamp.today().date())
-    daily = store.read_daily(cfg, end=d1)
-    codes = sorted(daily["code"].unique()) if len(daily) else []
+    have_norm = pit.read_snapshots(cfg)
 
     if offline:
+        if len(have_norm) and not force:
+            return have_norm
+        d1 = store.latest_date(cfg) or str(pd.Timestamp.today().date())
+        daily = store.read_daily(cfg, end=d1)
+        codes = sorted(daily["code"].unique()) if len(daily) else []
         out = _offline_snapshot_history(cfg, codes)
-        return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert", source="synthetic")
+        return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert",
+                                   source="synthetic")
 
     frames = []
     for idx in ("000300", "000905"):
         try:
             c = fetch_constituents_ak(idx)
+            if c is None or len(c) == 0:
+                continue
+            c = pd.DataFrame(c).copy()
             c["index_code"] = idx
-            frames.append(c)
-        except Exception:  # noqa: BLE001
+            frames.append(c[["code", "index_code"]])
+        except Exception:  # noqa: BLE001 单指数失败不阻塞
             continue
     if frames:
         out = pd.concat(frames, ignore_index=True)
@@ -201,10 +204,14 @@ def sync_constituents(cfg: dict, offline: bool = False, force: bool = False) -> 
         return pit.write_snapshots(cfg, out, mode="upsert", source="akshare")
 
     if len(have_norm):
-        # 联网失败不覆盖已有历史快照
+        # 联网失败：保留已有快照（不覆盖真实，也不拿合成覆盖合法历史）
         return have_norm
+    d1 = store.latest_date(cfg) or str(pd.Timestamp.today().date())
+    daily = store.read_daily(cfg, end=d1)
+    codes = sorted(daily["code"].unique()) if len(daily) else []
     out = _offline_snapshot_history(cfg, codes)
-    return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert", source="synthetic")
+    return pit.write_snapshots(cfg, out, mode="replace" if force else "upsert",
+                               source="synthetic")
 
 
 def constituents_asof(cfg: dict, date: str, index_code: str | None = None,

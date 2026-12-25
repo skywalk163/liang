@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 
 from ..config import ensure_dir, outputs_dir
-from . import auxdata, quality, sources, store
+from . import auxdata, pit, quality, sources, store
 
 
 def _today() -> str:
@@ -96,18 +97,17 @@ def cmd_data_sync(args) -> int:
     if not offline:
         if core_only:
             cons = auxdata.sync_constituents(cfg, offline=False, force=True)
-            meta = store.read_aux(cfg, "index_constituents_meta")
+            # 只按最新一期快照过滤（历史快照仅供 PIT 回测，不代表当前核心池）
+            latest_date = pd.to_datetime(cons["date"]).max() if len(cons) else None
             src = "unknown"
-            try:
-                if meta is not None and len(meta) and "source" in meta.columns:
-                    src = str(meta["source"].iloc[0])
-            except Exception:  # noqa: BLE001
-                pass
+            if latest_date is not None and len(cons):
+                periods = pit.snapshot_sources(cfg).get("periods") or []
+                srcs = sorted({str(p["source"]) for p in periods
+                               if p.get("date") == str(latest_date.date())})
+                src = srcs[0] if len(srcs) == 1 else ("mixed" if len(srcs) > 1 else "unknown")
             if src != "akshare":
                 print(f"[liang] --core-only：未能获取真实指数成分（source={src}），中止同步")
                 return 2
-            # 只按最新一期快照过滤（历史快照仅供 PIT 回测，不代表当前核心池）
-            latest_date = pd.to_datetime(cons["date"]).max() if len(cons) else None
             cons_latest = cons[pd.to_datetime(cons["date"]) == latest_date] if len(cons) else cons
             stock_list = sync_stock_list(cfg, offline=False, limit=0)
             stock_list = filter_core_stock_list(stock_list, cons_latest)
@@ -173,4 +173,23 @@ def cmd_data_sync(args) -> int:
         q = quality.run_quality(cfg, date=latest, cross_check=False)
         print(f"[liang] 质检：{'PASS' if q['ok'] else 'FAIL'} issues={len(q['issues'])} warns={len(q['warns'])} -> {q['report']}")
     print(f"[liang] data sync 完成：codes={len(store.list_codes(cfg))} rows={len(store.read_daily(cfg, columns=['date']))} latest={store.latest_date(cfg)}")
+    return 0
+
+def cmd_data_pit_import(args) -> int:
+    """`liang data pit-import --file PATH [--source manual]`：导入真实历史成分快照。"""
+    cfg = args.cfg
+    path = getattr(args, "file", None)
+    source = getattr(args, "source", None) or "manual"
+    try:
+        summary = pit.import_snapshots(cfg, path, source=source)
+    except Exception as e:  # noqa: BLE001 文件/列/空数据错误统一非 0 退出
+        print(f"[liang] data pit-import 失败：{e}")
+        return 1
+    print(
+        f"[liang] PIT 快照导入完成 source={summary['source']} rows={summary['n_rows']} "
+        f"dates={summary['n_dates']}({','.join(summary['dates'][:5])}{'...' if summary['n_dates'] > 5 else ''}) "
+        f"indices={','.join(summary['index_codes'])} -> 累计 {summary['n_total_rows']} 行 / "
+        f"{summary['n_total_dates']} 期")
+    if getattr(args, "json", False):
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

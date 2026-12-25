@@ -35,6 +35,7 @@ import pandas as pd  # noqa: E402
 from liang.strategies import baselines as B  # noqa: E402
 from liang.strategies import lifecycle as LC  # noqa: E402
 from liang.strategies import registry as RG  # noqa: E402
+from liang.strategies import scoring as SC  # noqa: E402
 
 QUEUE_COLS = ["candidate_id", "created_at", "week", "hypothesis", "factors", "applicable_regime",
               "invalidation_rule", "metric_target", "status", "ins_ic", "oos_ic", "oos_icir", "monotonic",
@@ -719,6 +720,86 @@ def _score_fn_from_wide(sw: pd.DataFrame):
     return fn
 
 
+def _parse_json_maybe(v):
+    """队列 TEXT 字段尽量解析成 dict/list；失败原样返回。"""
+    if isinstance(v, str):
+        t = v.strip()
+        if t[:1] in "{[":
+            try:
+                return json.loads(t)
+            except (TypeError, ValueError):
+                return v
+    return v
+
+
+def candidate_spec(r: dict) -> dict:
+    """候选队列记录 → 可执行策略 spec（T-1285，不伪造因子名）。
+
+    * 能解析出 names+weights 且通过 scoring 校验 → ``factor_weight``；
+    * scan 参数扫描候选、缺表达式/权重、未知因子 → 显式 ``unknown`` 降级 spec（写明 reason）；
+    * 附带 signal_mode / filter_params 必要字段。
+    """
+    r = dict(r or {})
+    raw = _parse_json_maybe(r.get("factors"))
+    sm = r.get("signal_mode")
+    signal_mode = "rebalance"
+    if sm is not None and not (isinstance(sm, float) and pd.isna(sm)) and str(sm).strip():
+        signal_mode = str(sm).strip()
+    fp = _parse_json_maybe(r.get("filter_params"))
+    if isinstance(fp, str) and not fp.strip():
+        fp = {}
+    if fp is None:
+        fp = {}
+    meta = {"signal_mode": signal_mode, "filter_params": fp}
+    if isinstance(raw, dict):
+        names = raw.get("names")
+        weights = raw.get("weights")
+        expr = raw.get("expr")
+        if isinstance(names, str):
+            names = [names]
+        names = [str(x) for x in names] if isinstance(names, (list, tuple)) else []
+        expr_s = str(expr or "").strip()
+        is_scan = (names == ["scan_param"] or expr_s.lower().startswith("scan")
+                   or "scan_metrics" in raw or (not names and isinstance(raw.get("params"), dict)))
+        if is_scan or not names:
+            spec = {"version": 1, "kind": "unknown",
+                    "source": "scan" if is_scan else "research",
+                    "reason": ("参数扫描候选无因子表达式，不可直接在线打分" if is_scan
+                               else "候选记录缺少可解析的因子 names/weights")}
+            if is_scan and isinstance(raw.get("params"), dict):
+                meta["filter_params"] = raw["params"]
+            spec.update(meta)
+            return spec
+        wmap = None
+        if isinstance(weights, dict):
+            wmap = {n: weights.get(n) for n in names if n in weights}
+            if len(wmap) != len(names):
+                wmap = None
+        elif isinstance(weights, (list, tuple)) and len(weights) == len(names):
+            wmap = dict(zip(names, weights))
+        if wmap is not None:
+            cand = {"version": 1, "kind": "factor_weight", "names": names, "weights": wmap}
+            if expr_s:
+                cand["expr"] = expr_s
+            cand.update(meta)
+            ok, reason = SC.validate_spec(cand)
+            if ok:
+                return cand
+            spec = {"version": 1, "kind": "unknown", "source": "research",
+                    "reason": f"候选因子规格不可用：{reason}"}
+            spec.update(meta)
+            return spec
+        spec = {"version": 1, "kind": "unknown", "source": "research",
+                "reason": "候选记录缺少可解析的因子 names/weights"}
+        spec.update(meta)
+        return spec
+    if isinstance(raw, str) and raw.strip().lower().startswith("scan"):
+        return {"version": 1, "kind": "unknown", "source": "scan",
+                "reason": "参数扫描候选无因子表达式，不可直接在线打分", **meta}
+    return {"version": 1, "kind": "unknown", "source": "research",
+            "reason": "候选记录缺少可解析的因子 names/weights", **meta}
+
+
 def run_monthly(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = False, now=None, dry_run: bool = False,
                 queue: ResearchQueue | None = None, registry: RG.StrategyRegistry | None = None) -> dict:
     """每月评审晋级：把 status=backtest_pass 的候选按月度晋级上限晋升为 paper（登记注册表并留痕）。"""
@@ -733,35 +814,71 @@ def run_monthly(cfg: dict, daily: pd.DataFrame | None = None, offline: bool = Fa
     cand = q.list(status="backtest_pass")
     rows = []
     promoted = 0
+    spec_written = 0
     for _, r in cand.iterrows():
         cid = str(r["candidate_id"])
         if reg.get(cid) is None and promoted >= quota:
-            rows.append({"candidate_id": cid, "promoted": "否", "reason": f"月度晋级上限 {p['max_promotions_per_month']} 已达，留待下月"})
+            rows.append({"candidate_id": cid, "promoted": "否",
+                         "reason": f"月度晋级上限 {p['max_promotions_per_month']} 已达，留待下月",
+                         "spec_written": False, "spec_note": "未晋级（配额已满）"})
             continue
         if dry_run:
-            rows.append({"candidate_id": cid, "promoted": "dry-run", "reason": "可晋级 paper"})
+            rows.append({"candidate_id": cid, "promoted": "dry-run", "reason": "可晋级 paper",
+                         "spec_written": False, "spec_note": "dry-run（未写入 spec）"})
             continue
+        existed = reg.get(cid) is not None
         try:
-            if reg.get(cid) is None:
+            if not existed:
                 reg.register(cid, name=f"研究候选 {cid}", kind="时效型", holding_type="swing",
                              hypothesis=str(r.get("hypothesis", "")), applicable_regime=str(r.get("applicable_regime", "all")),
                              invalidation_rule=str(r.get("invalidation_rule", "")))
                 LC.transition(reg, cid, "backtest_pass", reason="研究评审通过（样本外+成本后+相关性）", cfg=cfg, actor="research")
                 LC.transition(reg, cid, "paper", reason="进入虚拟观察（paper，≥20 交易日）", cfg=cfg, actor="research")
+        except Exception as e:  # noqa: BLE001
+            rows.append({"candidate_id": cid, "promoted": "否", "reason": f"晋级失败：{e}",
+                         "spec_written": False, "spec_note": "晋级失败，未写 spec"})
+            continue
+        # T-1285：晋级到 paper 时把候选规格落到 strategy_specs（幂等；失败不推翻晋级）
+        spec_ok = False
+        spec_note = ""
+        try:
+            if reg.get_spec(cid) is None:
+                reg.set_spec(cid, candidate_spec(r.to_dict()))
+                spec_ok = True
+                spec_written += 1
+            else:
+                spec_note = "spec 已存在（幂等跳过）"
+        except Exception as e:  # noqa: BLE001
+            spec_note = f"spec 写入失败：{e}"
+        try:
             q.update(cid, status="paper", promoted_at=promoted_at)
             promoted += 1
-            rows.append({"candidate_id": cid, "promoted": "是", "reason": "晋级 paper 虚拟观察"})
+            rows.append({"candidate_id": cid, "promoted": "是", "reason": "晋级 paper 虚拟观察",
+                         "spec_written": spec_ok, "spec_note": spec_note})
         except Exception as e:  # noqa: BLE001
-            rows.append({"candidate_id": cid, "promoted": "否", "reason": f"晋级失败：{e}"})
+            rows.append({"candidate_id": cid, "promoted": "否", "reason": f"晋级失败：{e}",
+                         "spec_written": spec_ok, "spec_note": spec_note})
     append_experiment_log(cfg, [{"candidate_id": x["candidate_id"], "hypothesis": "月度评审晋级", "factors": "—",
                                  "verdict": "promoted" if x["promoted"] == "是" else "stay",
                                  "promoted": x["promoted"], "reason": x["reason"]} for x in rows]) if rows else None
+    # T-1286：月度晋级到 paper 后自动评估 paper → online（dry_run 透传；异常不影响月审返回）
+    paper_rows = pd.DataFrame()
+    paper_promoted = 0
+    try:
+        paper_rows = LC.evaluate_paper_promotions(cfg, reg, daily=daily, now=ts, dry_run=dry_run)
+        if isinstance(paper_rows, pd.DataFrame) and len(paper_rows) and "promoted" in paper_rows.columns:
+            paper_promoted = int(paper_rows["promoted"].fillna(False).astype(bool).sum())
+    except Exception as e:  # noqa: BLE001
+        paper_rows = pd.DataFrame([{"strategy_id": "", "action": "error", "promoted": False,
+                                    "reasons": f"paper→online 自动晋级失败：{type(e).__name__}: {e}"}])
+        paper_promoted = 0
     if queue is None:
         q.close()
     if registry is None:
         reg.close()
     return {"month": ym, "quota_before": quota, "promoted": promoted, "rows": pd.DataFrame(rows),
-            "pending": int(len(cand))}
+            "pending": int(len(cand)), "spec_written": spec_written,
+            "paper_promoted": paper_promoted, "paper_rows": paper_rows}
 
 
 # ---------------------------------------------------------------------------

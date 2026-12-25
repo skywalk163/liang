@@ -37,10 +37,40 @@ def _trading_dates(daily: pd.DataFrame) -> list[pd.Timestamp]:
     return sorted(pd.to_datetime(daily["date"]).dt.normalize().unique())
 
 
-def default_score_fn(cfg: dict, daily_trunc: pd.DataFrame):
-    """默认在线打分：S1 三因子（反转/低换手/低波动）等权复合，只用截断后的日线，保证因果。"""
+def _s1_score_fn(daily_trunc: pd.DataFrame):
+    """原 S1 三因子等权复合（反转/低换手/低波动），数值与权重保持与旧实现完全一致。"""
     names = list(B.S1_FACTORS)
     return B.make_score_fn(daily_trunc, names)
+
+
+def default_score_fn(cfg: dict, daily_trunc: pd.DataFrame):
+    """默认在线打分：优先按注册表 online 策略规格路由组合（T-1285），否则回退 S1 三因子。
+
+    只用截断后的日线，保证因果。返回函数附带 ``.info``（路由/降级信息）；任何异常回退 S1，
+    不影响盘后信号生成。
+    """
+    fn = None
+    info: dict = {}
+    try:
+        from ..strategies import scoring as SC
+        fn, info = SC.online_score_fn(cfg, daily_trunc)
+    except Exception as e:  # noqa: BLE001 在线路由异常 → 回退 S1
+        fn = None
+        info = {"mode": "fallback_s1", "fallback": True,
+                "reason": f"在线打分路由异常（回退 S1）：{type(e).__name__}: {e}"}
+    if fn is not None:
+        try:
+            fn.info = info
+        except Exception:  # noqa: BLE001
+            pass
+        return fn
+    s1 = _s1_score_fn(daily_trunc)
+    try:
+        s1.info = {**({"mode": "fallback_s1", "fallback": True} if not info else {}), **info,
+                   "fallback": True, "mode": "fallback_s1"}
+    except Exception:  # noqa: BLE001
+        pass
+    return s1
 
 
 def _meta_update_state(cfg: dict, meta_state: dict | None, note: str = "无信号") -> None:

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -29,13 +30,65 @@ from . import store
 from .store import normalize_code
 
 SNAPSHOT_COLUMNS = ["date", "index_code", "code"]
+SOURCE_TABLE = "index_constituents_sources"
+SOURCE_COLUMNS = ["date", "index_code", "source", "updated", "n_codes"]
 DEFAULT_AUDIT_LOOKBACK = 20
+_SYNTHETIC_MARKERS = ("synthetic", "demo", "simulated", "fake", "offline")
 
 
 # ---------------------------- 规范化 / 读写 ----------------------------
 
+def _norm_source(source: Any) -> str:
+    """来源标记归一：去空白、小写；空值记为 ``unknown``。"""
+    s = str(source or "").strip().lower()
+    return s or "unknown"
+
+
+def is_synthetic_source(source: Any) -> bool:
+    """是否离线合成/演示来源（synthetic/demo/...）。"""
+    s = _norm_source(source)
+    return any(m in s for m in _SYNTHETIC_MARKERS)
+
+
+def is_real_source(source: Any) -> bool:
+    """是否真实来源（akshare/manual/real 等非 synthetic、非 unknown 标记）。"""
+    s = _norm_source(source)
+    if s in ("", "unknown"):
+        return False
+    return not is_synthetic_source(s)
+
+
+def _normalize_date_values(values: pd.Series) -> pd.Series:
+    """日期归一到日（去时区、去时分秒）；无法解析的记为 NaT。"""
+    if len(values) == 0:
+        return pd.Series([], index=values.index, dtype="datetime64[ns]")
+    try:
+        dt = pd.to_datetime(values, errors="coerce", format="mixed")
+    except TypeError:  # 旧版 pandas 无 format="mixed"
+        try:
+            dt = pd.to_datetime(values, errors="coerce")
+        except Exception:  # noqa: BLE001
+            dt = None
+    except Exception:  # noqa: BLE001 混合时区/脏数据走逐元素解析
+        dt = None
+    if dt is not None and isinstance(dt.dtype, pd.DatetimeTZDtype):
+        return dt.dt.tz_localize(None).dt.normalize()
+    if dt is None or dt.dtype == object:
+        vals: list[Any] = []
+        for v in values:
+            try:
+                t = pd.Timestamp(v)
+                if t.tzinfo is not None:
+                    t = t.tz_localize(None)
+                vals.append(t.normalize())
+            except Exception:  # noqa: BLE001
+                vals.append(pd.NaT)
+        return pd.Series(vals, index=values.index, dtype="datetime64[ns]")
+    return dt.dt.normalize()
+
+
 def normalize_snapshots(df: pd.DataFrame | None) -> pd.DataFrame:
-    """规范化为 ``date, index_code, code``：date 归一到 Timestamp、code 补零 6 位、去重排序。
+    """规范化为 ``date, index_code, code``：date 归一到日（去时区）、code 补零 6 位、去重排序。
 
     空表/缺列返回空 schema 表，不抛异常。
     """
@@ -43,13 +96,14 @@ def normalize_snapshots(df: pd.DataFrame | None) -> pd.DataFrame:
         return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
     try:
         out = pd.DataFrame(df).copy()
+        out.columns = [str(c).strip() for c in out.columns]
         if not {"date", "index_code", "code"} <= set(out.columns):
             return pd.DataFrame(columns=SNAPSHOT_COLUMNS)
         out = out.dropna(subset=["date", "code"])
-        out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.normalize()
+        out["date"] = _normalize_date_values(out["date"])
         out = out[out["date"].notna()]
         out["code"] = out["code"].map(normalize_code).astype(str)
-        out["index_code"] = out["index_code"].astype(str).str.zfill(6)
+        out["index_code"] = out["index_code"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
         out = out[out["code"].str.len() > 0]
         out = out[SNAPSHOT_COLUMNS].drop_duplicates(["date", "index_code", "code"])
         return out.sort_values(["date", "index_code", "code"]).reset_index(drop=True)
@@ -66,6 +120,128 @@ def read_snapshots(cfg: dict) -> pd.DataFrame:
     return normalize_snapshots(df)
 
 
+def read_snapshot_sources(cfg: dict) -> pd.DataFrame:
+    """读取按 ``(date, index_code)`` 粒度的来源表；缺失/坏文件返回空表。"""
+    try:
+        df = store.read_aux(cfg, SOURCE_TABLE)
+    except Exception:  # noqa: BLE001
+        df = None
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=SOURCE_COLUMNS)
+    try:
+        out = pd.DataFrame(df).copy()
+        out.columns = [str(c).strip() for c in out.columns]
+        if not {"date", "index_code"} <= set(out.columns):
+            return pd.DataFrame(columns=SOURCE_COLUMNS)
+        out["date"] = _normalize_date_values(out["date"])
+        out = out[out["date"].notna()]
+        out["index_code"] = out["index_code"].astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(6)
+        out["source"] = (out["source"] if "source" in out.columns else "unknown")
+        out["source"] = out["source"].fillna("unknown").map(_norm_source)
+        out["updated"] = (out["updated"] if "updated" in out.columns else "").fillna("").astype(str)
+        out["n_codes"] = pd.to_numeric(out["n_codes"] if "n_codes" in out.columns else 0,
+                                       errors="coerce").fillna(0).astype(int)
+        return (out[SOURCE_COLUMNS]
+                .drop_duplicates(["date", "index_code"], keep="last")
+                .sort_values(["date", "index_code"]).reset_index(drop=True))
+    except Exception:  # noqa: BLE001 坏来源表按缺失处理
+        return pd.DataFrame(columns=SOURCE_COLUMNS)
+
+
+def _legacy_meta(cfg: dict) -> tuple[str, str]:
+    """兼容读取旧 ``index_constituents_meta``：返回 (source, updated)。"""
+    try:
+        meta = store.read_aux(cfg, "index_constituents_meta")
+    except Exception:  # noqa: BLE001
+        meta = None
+    if meta is None or len(meta) == 0:
+        return "unknown", ""
+    try:
+        src = _norm_source(meta["source"].iloc[0]) if "source" in meta.columns else "unknown"
+        upd = str(meta["updated"].iloc[0]) if "updated" in meta.columns else ""
+        return src, upd
+    except Exception:  # noqa: BLE001
+        return "unknown", ""
+
+
+def _source_map(cfg: dict, snapshots: pd.DataFrame | None = None) -> tuple[dict[tuple, dict], bool]:
+    """按 ``(date, index_code)`` 汇总来源；缺来源记录的期回退旧 meta。
+
+    返回 (map, meta_fallback_used)。map 值含 source/updated/n_codes/from_meta。
+    """
+    snap = normalize_snapshots(snapshots) if snapshots is not None else read_snapshots(cfg)
+    src_df = read_snapshot_sources(cfg)
+    meta_src, meta_upd = _legacy_meta(cfg)
+    out: dict[tuple, dict] = {}
+    if len(snap):
+        counts = snap.groupby(["date", "index_code"]).size().to_dict()
+    else:
+        counts = {}
+    for row in src_df.itertuples(index=False):
+        key = (pd.Timestamp(row.date).normalize(), str(row.index_code))
+        out[key] = {"source": _norm_source(row.source), "updated": str(row.updated),
+                    "n_codes": int(row.n_codes), "from_meta": False}
+    fallback_used = False
+    for key in counts:
+        if key not in out:
+            fallback_used = True
+            out[key] = {"source": meta_src, "updated": meta_upd,
+                        "n_codes": int(counts[key]), "from_meta": True}
+        else:
+            out[key]["n_codes"] = int(counts[key])
+    return out, fallback_used
+
+
+def snapshot_sources(cfg: dict) -> dict[str, Any]:
+    """只读汇总：每期 ``(date, index_code)`` 的来源与 synthetic/real 标记。
+
+    返回可 JSON 序列化字典：``ok / n_periods / n_dates / has_real / has_synthetic /
+    synthetic_only / meta_fallback / by_source / periods / warnings``。
+    旧数据没有来源表时兼容回退 ``index_constituents_meta`` 并标注 ``meta_fallback``。
+    """
+    snap = read_snapshots(cfg)
+    smap, meta_fallback = _source_map(cfg, snap)
+    periods: list[dict[str, Any]] = []
+    by_source: dict[str, int] = {}
+    for key in sorted(smap.keys()):
+        date_ts, idx = key
+        info = smap[key]
+        src = info["source"]
+        by_source[src] = by_source.get(src, 0) + 1
+        periods.append({
+            "date": str(pd.Timestamp(date_ts).date()),
+            "index_code": str(idx),
+            "source": src,
+            "synthetic": is_synthetic_source(src),
+            "real": is_real_source(src),
+            "updated": info.get("updated", ""),
+            "n_codes": int(info.get("n_codes", 0)),
+            "from_meta": bool(info.get("from_meta", False)),
+        })
+    n_dates = len({p["date"] for p in periods})
+    has_real = any(p["real"] for p in periods)
+    has_synthetic = any(p["synthetic"] for p in periods)
+    warnings_: list[str] = []
+    if not periods:
+        warnings_.append("没有任何指数成分快照")
+    elif not has_real:
+        warnings_.append("全部成分快照均为 synthetic/unknown 来源，不是真实历史成分")
+    if meta_fallback and periods:
+        warnings_.append("部分快照期缺少逐期来源记录，已兼容回退 index_constituents_meta")
+    return {
+        "ok": bool(periods),
+        "n_periods": len(periods),
+        "n_dates": n_dates,
+        "has_real": bool(has_real),
+        "has_synthetic": bool(has_synthetic),
+        "synthetic_only": bool(periods) and not has_real,
+        "meta_fallback": bool(meta_fallback),
+        "by_source": dict(sorted(by_source.items())),
+        "periods": periods,
+        "warnings": warnings_,
+    }
+
+
 def snapshot_dates(cfg: dict, index_code: str | None = None) -> list[pd.Timestamp]:
     """返回已有快照日期（升序、去重）。"""
     snap = read_snapshots(cfg)
@@ -76,45 +252,187 @@ def snapshot_dates(cfg: dict, index_code: str | None = None) -> list[pd.Timestam
     return [pd.Timestamp(d).normalize() for d in sorted(snap["date"].unique())]
 
 
+def _write_sources(cfg: dict, snap: pd.DataFrame, smap: dict[tuple, dict],
+                   written_keys: set[tuple], incoming_source: str, now_iso: str) -> pd.DataFrame:
+    """按 out 快照重建来源表：新写入期用 incoming_source，保留期沿用原来源。"""
+    counts = snap.groupby(["date", "index_code"]).size().to_dict() if len(snap) else {}
+    rows: list[dict[str, Any]] = []
+    for (date_ts, idx), n in counts.items():
+        key = (pd.Timestamp(date_ts).normalize(), str(idx))
+        if key in written_keys:
+            src, upd = incoming_source, now_iso
+        else:
+            info = smap.get(key) or {}
+            src = _norm_source(info.get("source", "unknown"))
+            upd = str(info.get("updated", "")) or now_iso
+        rows.append({"date": key[0], "index_code": key[1], "source": src,
+                     "updated": upd, "n_codes": int(n)})
+    out = pd.DataFrame(rows, columns=SOURCE_COLUMNS)
+    if len(out):
+        out = out.sort_values(["date", "index_code"]).reset_index(drop=True)
+    store.write_aux(cfg, SOURCE_TABLE, out)
+    return out
+
+
+def _write_legacy_meta(cfg: dict, snap: pd.DataFrame, src_df: pd.DataFrame,
+                       fallback_source: str) -> None:
+    """兼容旧元信息表：单一来源写该来源，混合来源写 mixed。"""
+    srcs = sorted(set(src_df["source"].astype(str))) if len(src_df) else []
+    src = srcs[0] if len(srcs) == 1 else ("mixed" if len(srcs) > 1 else _norm_source(fallback_source))
+    meta = {
+        "source": src,
+        "updated": pd.Timestamp.now().isoformat(),
+        "n_snapshots": int(snap["date"].nunique()) if len(snap) else 0,
+        "first_date": str(snap["date"].min().date()) if len(snap) else "",
+        "last_date": str(snap["date"].max().date()) if len(snap) else "",
+    }
+    try:
+        store.write_aux(cfg, "index_constituents_meta", pd.DataFrame([meta]))
+    except Exception:  # noqa: BLE001 元信息写失败不影响快照事实
+        pass
+
+
 def write_snapshots(cfg: dict, snapshots: pd.DataFrame | None, mode: str = "upsert",
-                    source: str | None = None) -> pd.DataFrame:
-    """写入历史成分快照。
+                    source: str | None = None, force: bool = False) -> pd.DataFrame:
+    """写入历史成分快照，并按 ``(date, index_code)`` 记录来源。
 
     * ``mode="upsert"``（默认）：按 ``(date, index_code)`` 粒度替换/追加——同日同指数
       用新记录覆盖，其它历史日期与其它指数原样保留，**不删除已有历史快照**；
-    * ``mode="replace"``：整体重建（仅供 ``force`` 离线重建使用）。
+    * ``mode="replace"``：整体重建（仅供 ``force`` 离线重建或显式真实来源导入使用）。
+
+    来源保护：
+      * ``synthetic``（以及无来源 unknown）写入**不得覆盖**同一 ``(date, index_code)``
+        已记录为真实来源（``akshare``/``manual``/``real`` 等非 synthetic）的快照；
+        upsert 时跳过冲突期并保留真实快照，replace 时保留真实期、只重建合成期；
+      * 真实快照只能被显式真实来源写入（或 ``force=True``）替换。
 
     幂等：重复写入同一批快照结果不变。返回写入后的全量快照。
     """
     new = normalize_snapshots(snapshots)
+    incoming_source = _norm_source(source)
+    incoming_real = is_real_source(incoming_source)
+    can_overwrite_real = incoming_real or bool(force)
     existing = read_snapshots(cfg)
+    smap, _ = _source_map(cfg, existing)
+    real_keys = {k for k, v in smap.items() if is_real_source(v.get("source"))}
+    new_keys = set(zip(new["date"], new["index_code"])) if len(new) else set()
+    now_iso = pd.Timestamp.now().isoformat()
+
     if mode == "replace":
-        out = new
+        if not can_overwrite_real and real_keys:
+            preserve = existing[[(d, i) in real_keys
+                                 for d, i in zip(existing["date"], existing["index_code"])]] if len(existing) else existing
+            keep_new = new[[(d, i) not in real_keys
+                            for d, i in zip(new["date"], new["index_code"])]] if len(new) else new
+            parts = [x for x in (preserve, keep_new) if x is not None and len(x) > 0]
+            out = normalize_snapshots(pd.concat(parts, ignore_index=True)) if parts else pd.DataFrame(columns=SNAPSHOT_COLUMNS)
+            written_keys = new_keys - real_keys
+        else:
+            out = new
+            written_keys = set(new_keys)
     else:
         if len(new) == 0:
             return existing
+        block_keys = set() if can_overwrite_real else set(real_keys)
+        keep_new = new[[(d, i) not in block_keys
+                        for d, i in zip(new["date"], new["index_code"])]] if block_keys else new
+        written_keys = new_keys - block_keys
         if len(existing) == 0:
-            out = new
+            out = normalize_snapshots(keep_new)
         else:
-            keys = set(zip(new["date"], new["index_code"]))
-            keep_mask = ~existing.apply(lambda r: (r["date"], r["index_code"]) in keys, axis=1)
-            old_keep = existing[keep_mask] if len(existing) else existing
-            out = pd.concat([old_keep, new], ignore_index=True)
-            out = normalize_snapshots(out)
+            if len(written_keys):
+                old_keep = existing[[(d, i) not in written_keys
+                                     for d, i in zip(existing["date"], existing["index_code"])]]
+            else:
+                old_keep = existing
+            parts = [x for x in (old_keep, keep_new) if x is not None and len(x) > 0]
+            out = normalize_snapshots(pd.concat(parts, ignore_index=True)) if parts else existing
+
     store.write_aux(cfg, "index_constituents", out)
-    if source is not None:
-        meta = {
-            "source": str(source),
-            "updated": pd.Timestamp.now().isoformat(),
-            "n_snapshots": int(out["date"].nunique()) if len(out) else 0,
-            "first_date": str(out["date"].min().date()) if len(out) else "",
-            "last_date": str(out["date"].max().date()) if len(out) else "",
-        }
-        try:
-            store.write_aux(cfg, "index_constituents_meta", pd.DataFrame([meta]))
-        except Exception:  # noqa: BLE001 元信息写失败不影响快照事实
-            pass
+    out_keys = set(zip(out["date"], out["index_code"])) if len(out) else set()
+    src_df = _write_sources(cfg, out, smap, written_keys & out_keys, incoming_source, now_iso)
+    if source is not None or len(out):
+        _write_legacy_meta(cfg, out, src_df, incoming_source)
     return out
+
+
+def _load_import_frame(path: Path) -> pd.DataFrame:
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".csv":
+            return pd.read_csv(path, dtype=str)
+        if suffix in (".parquet", ".pq"):
+            return pd.read_parquet(path)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"读取导入文件失败：{path}（{type(e).__name__}: {e}）") from e
+    raise ValueError(f"不支持的文件格式：{suffix or '无扩展名'}（仅支持 .csv / .parquet）")
+
+
+def import_snapshots(cfg: dict, path: str | Path, source: str = "manual") -> dict[str, Any]:
+    """从本地 CSV/Parquet 导入真实历史成分快照（纯本地、不联网）。
+
+    文件必须含 ``date,index_code,code`` 三列；规范化 code 补零 / date 去时区归一日；
+    按 ``(date, index_code)`` upsert 幂等，保留其它历史日期与指数，并记录来源。
+    空文件 / 缺列 / 无有效行 / 文件不存在均抛明确 ``ValueError``。
+    返回可 JSON 序列化的导入摘要。
+    """
+    src = _norm_source(source)
+    if src in ("", "unknown"):
+        raise ValueError("source 不能为空（默认 manual）")
+    if path is None or not str(path).strip():
+        raise ValueError("缺少导入文件路径")
+    p = Path(str(path)).expanduser()
+    if not p.exists() or not p.is_file():
+        raise ValueError(f"导入文件不存在：{p}")
+    raw = _load_import_frame(p)
+    if raw is None or len(raw) == 0:
+        raise ValueError(f"导入文件为空：{p}")
+    raw = pd.DataFrame(raw).copy()
+    raw.columns = [str(c).strip() for c in raw.columns]
+    required = ["date", "index_code", "code"]
+    missing = [c for c in required if c not in raw.columns]
+    if missing:
+        raise ValueError(
+            f"导入文件缺少必需列：{', '.join(missing)}（需含 date,index_code,code；实际列：{list(raw.columns)}）")
+    n_raw = int(len(raw))
+    norm = normalize_snapshots(raw[required])
+    if len(norm) == 0:
+        raise ValueError("导入文件没有有效行（date/index_code/code 为空或无法解析）")
+
+    # 写入前记录真实来源冲突（仅用于摘要说明，不影响真实/合成保护语义）
+    existing_src, _ = _source_map(cfg)
+    real_keys = {k for k, v in existing_src.items() if is_real_source(v.get("source"))}
+    imp_keys = set(zip(norm["date"], norm["index_code"]))
+    blocked_real = len(imp_keys & real_keys) if not is_real_source(src) else 0
+
+    out = write_snapshots(cfg, norm, mode="upsert", source=src)
+    dates = [str(pd.Timestamp(d).date()) for d in sorted(norm["date"].unique())]
+    index_codes = sorted(norm["index_code"].astype(str).unique().tolist())
+    periods = []
+    for (d, idx), part in norm.groupby(["date", "index_code"], sort=True):
+        periods.append({"date": str(pd.Timestamp(d).date()), "index_code": str(idx),
+                        "n_codes": int(len(part))})
+    by_date = {d: int((norm["date"] == pd.Timestamp(d)).sum()) for d in dates}
+    return {
+        "path": str(p),
+        "source": src,
+        "real": bool(is_real_source(src)),
+        "n_raw_rows": n_raw,
+        "n_rows": int(len(norm)),
+        "n_dropped_rows": max(0, n_raw - int(len(norm))),
+        "n_dates": len(dates),
+        "dates": dates,
+        "n_index_codes": len(index_codes),
+        "index_codes": index_codes,
+        "n_periods": len(periods),
+        "periods": periods,
+        "by_date": by_date,
+        "n_blocked_real_periods": int(blocked_real),
+        "n_total_rows": int(len(out)),
+        "n_total_dates": int(out["date"].nunique()) if len(out) else 0,
+        "n_total_periods": int(out.groupby(["date", "index_code"]).ngroups) if len(out) else 0,
+        "updated": pd.Timestamp.now().isoformat(),
+    }
 
 
 # ---------------------------- 严格 PIT 查询 ----------------------------

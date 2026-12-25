@@ -207,3 +207,80 @@ print(pit.render_audit_markdown(report))
   属于诚实结果；补齐更早历史快照即可消除。
 - `strict=False` 兼容模式仅保留给极旧调用，核心链路（回测/信号/自动闭环）均执行严格 as-of。
 - 后续可把 `survivorship_bias_audit` 摘要写入周报/月报，并在研究流水线中作为回测前置门槛。
+## 10. 真实历史成分快照导入（T-1282）
+
+### 10.1 为什么需要导入
+
+离线合成（`source=synthetic`）只用于演示与单测；AKShare 只能拿到“当前”成分，追不到过去各期的真实成分。
+要把真实历史 PIT 序列补齐，需要从外部历史成分数据（指数公司公告、历史成分数据库、逐期归档）整理成
+本地表格后用 `pit.import_snapshots` 按真实生效日导入。本卡**不负责联网抓历史**，只提供导入、来源追踪与
+在线增量补齐；导入的数据是否真实由使用方保证，`source` 必须如实填写。
+
+### 10.2 文件格式（CSV / Parquet）
+
+必须包含三列（列名首尾空白会被清理）：
+
+| 列 | 说明 |
+| --- | --- |
+| `date` | 快照生效日，如 `2024-06-03` 或 `2024-06-03T00:00:00+08:00`；会去时区并归一到日 |
+| `index_code` | 指数代码，如 `000300` / `300`（自动 6 位补零） |
+| `code` | 成分股代码，`600000` / `sh600000` / `000001.SZ` / `1` 均规范为 6 位数字代码 |
+
+- 支持 `.csv`（utf-8 / utf-8-sig 建议）与 `.parquet`；其它后缀抛 `ValueError`。
+- 空文件、缺列、无有效行（日期/代码无法解析）、文件不存在均抛明确 `ValueError`；不会写脏数据。
+- 按 `(date, index_code)` upsert：同日同指数用新文件覆盖，其它历史日期与其它指数原样保留；重复导入幂等。
+
+### 10.3 用法
+
+CLI：
+
+```bash
+# 导入真实历史快照（默认 source=manual）
+python -m liang data pit-import --file data/ref_import/csi300_2024.csv --source manual
+
+# 也可显式标记来源（akshare / manual / real 均视为真实来源）
+python -m liang data pit-import --file history.parquet --source real
+```
+
+Python（适合脚本/测试）：
+
+```python
+from liang.data import pit
+summary = pit.import_snapshots(cfg, "history.csv", source="manual")
+# summary: n_rows / dates / index_codes / periods / source / n_total_* 等，可 json.dumps
+ss = pit.snapshot_sources(cfg)   # 每期 source 与 synthetic/real 标记
+```
+
+CLI 打印导入摘要（行数、日期、指数、来源、累计行数）；文件错误返回非 0。
+
+### 10.4 来源语义与真实/合成边界
+
+来源表：`data/ref/index_constituents_sources.parquet`，列
+`date, index_code, source, updated, n_codes`，按 `(date, index_code)` 粒度记录；旧数据没有来源表时
+`snapshot_sources(cfg)` 兼容回退 `index_constituents_meta`（`meta_fallback=True` 并给出 warning）。
+
+- `synthetic`（含 `demo`/`offline` 等标记）与 `unknown` 归为非真实；
+  `akshare` / `manual` / `real` 等非 synthetic 标记归为真实来源。
+- `write_snapshots(..., source="synthetic")` 的保护：**不得覆盖**同一 `(date, index_code)` 已记录为真实来源的快照。
+  - `mode="upsert"`：跳过与真实期冲突的写入，真实期原样保留，其它期正常追加；
+  - `mode="replace"`：保留已有真实期，只重建合成演示期（没有真实期时等同整体重建）。
+- 真实快照只能被显式真实来源写入（如 `manual` / `akshare` / `real`）或 `force=True` 替换。
+- `auxdata.sync_constituents`：
+  - `offline=False`：即使已有合成历史也**不再 early-return**，总是尝试抓取当前真实成分；成功后按抓取日
+    upsert 追加 `source="akshare"`，保留全部历史（旧合成期仍标 `synthetic`）；抓取失败保留既有快照，
+    不用合成覆盖真实；完全没有快照时才回退离线合成。
+  - `offline=True`：无快照时生成多期合成演示；已有真实快照时不得覆盖真实日期（`force` 也只重建合成期，
+    或保持不动）。
+- `index_constituents_meta` 仍保留作兼容摘要：全部同一来源时写该来源，混合来源写 `mixed`。
+
+> 诚实边界：**离线合成仍不是真实历史成员**。导入 `manual`/`real` 来源的数据只代表“你导入的就是这些”，
+> 系统不校验其外部真实性；`akshare` 增量只代表抓取当日的当前成分，不能倒推历史。真实覆盖率与验收仍以
+> 后续真实数据审计/验收脚本为准。
+
+### 10.5 已知局限
+
+1. 不联网抓历史，不内置任何指数公司历史成分数据；需要用户自行准备合法来源的 CSV/Parquet；
+2. 只到 `(date, index_code)` 粒度，不处理盘中临时调整、公告生效时点差异；
+3. 同一期内若新文件只包含部分成分，会按整期替换（不会与旧名单合并），导入前请保证是完整一期名单；
+4. 来源分类基于标记字符串（`synthetic` 等为合成，其余非 unknown 为真实），不校验数据内容真实性；
+5. 旧数据首次补来源表前，`snapshot_sources` 会回退 meta 的单一来源，无法逐期区分时如实标注 `meta_fallback`。

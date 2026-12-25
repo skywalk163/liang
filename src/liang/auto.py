@@ -20,6 +20,7 @@ import pandas as pd
 from . import alerts as AL
 from .config import outputs_dir, repo_root
 from .data import auxdata, pit
+from .data import real_audit as RDA
 from .paper import broker_sim as BS
 from .paper import consistency_audit as CA
 from .paper import reconcile as RC
@@ -84,6 +85,25 @@ def _norm_daily(cfg: dict, daily: pd.DataFrame | None, offline: bool) -> pd.Data
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
     d["code"] = d["code"].astype(str).str.zfill(6)
     return d
+
+
+def _run_real_audit(cfg: dict, end: str | None = None, daily: pd.DataFrame | None = None) -> dict:
+    """真实数据覆盖审计（只读）；任何异常都降级为 warning，不得让 auto 失败。"""
+    try:
+        return RDA.audit_real_data(cfg, end=end, daily=daily)
+    except Exception as e:  # noqa: BLE001
+        msg = f"真实数据覆盖审计异常：{type(e).__name__}: {e}"
+        return {"ok": False, "error": msg,
+                "warnings": [{"code": "PIT_AUDIT_ERROR", "level": "warn", "message": msg}],
+                "warning_codes": ["PIT_AUDIT_ERROR"]}
+
+
+def _real_audit_md(audit: dict | None) -> str:
+    """渲染真实数据覆盖审计 Markdown 片段；异常降级为一行 warning。"""
+    try:
+        return RDA.render_audit_markdown(audit or {})
+    except Exception as e:  # noqa: BLE001
+        return f"## 真实数据覆盖审计\n\n- ⚠ 真实数据覆盖审计异常：{type(e).__name__}: {e}"
 
 
 def _resolve_date(daily: pd.DataFrame, date=None) -> pd.Timestamp:
@@ -213,6 +233,8 @@ def _write_daily_report(cfg: dict, res: dict, ledger: Ledger, daily: pd.DataFram
     else:
         L.append(f"- 未启用 PIT 过滤（status={pu.get('status')}）：{'；'.join(pu.get('warnings') or ['无快照'])}")
         L.append("- 已安全降级为当日可交易全集；信号 reason 中已标注降级。")
+    L.append("")
+    L.append(_real_audit_md(res.get("real_data_audit")).rstrip())
     L.append("")
     tw = res.get("target_weights") or {}
     L.append("## 目标权重（在线策略 × 状态矩阵）")
@@ -354,10 +376,13 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
     """每日盘后无人值守闭环。返回结果 dict（含各阶段状态、信号、撮合、报表路径、告警）。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "regime": {}, "target_weights": {},
 "weights_info": {}, "pit_universe": {}, "signal": {}, "meta_filter": {}, "paper": {}, "forward_verdict": {},
-                 "lifecycle": pd.DataFrame(), "report_path": None, "alerts": [], "markers": [], "ok": True}
+                 "lifecycle": pd.DataFrame(), "report_path": None, "alerts": [], "markers": [], "ok": True,
+                 "real_data_audit": {}}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_DAILY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        out["real_data_audit"] = {"status": "skipped_dry_run", "note": "dry-run（未执行真实数据覆盖审计）",
+                                  "warnings": [], "warning_codes": []}
         return out
     d = _norm_daily(cfg, daily, offline)
     ts = _resolve_date(d, date)
@@ -368,12 +393,15 @@ def daily_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = False
         out["ok"] = False
         out["stages"]["sync"] = {"ok": False, "note": f"{ds} 无数据"}
         out["markers"].append("DATA_EMPTY")
+        out["real_data_audit"] = _run_real_audit(cfg, end=ds, daily=d)
         return out
     new_alerts: list[dict] = []
 
     def _alert(level: str, category: str, msg: str) -> None:
         rec = AL.add_alert(cfg, level, category, msg, date=ds)
         new_alerts.append(rec)
+
+    out["real_data_audit"] = _run_real_audit(cfg, end=ds, daily=d)
 
     # 1) 同步数据（调用方未注入 daily 时由 ensure_daily 负责拉取/合成；此处只记录状态）
     out["stages"]["sync"] = {"ok": True, "note": f"数据 {len(trunc)} 行 / {trunc['code'].nunique()} 只股票 / {trunc['date'].nunique()} 个交易日"}
@@ -622,10 +650,13 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
                write_report: bool = True) -> dict:
     """每周：衰减/退役/复活处理 → 候选回测排队（T-21）→ 周报。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "decay": pd.DataFrame(), "revive": [],
-                 "research": {}, "consistency_audit": {}, "report_path": None, "alerts": [], "ok": True}
+                 "research": {}, "consistency_audit": {}, "report_path": None, "alerts": [], "ok": True,
+                 "real_data_audit": {}}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_WEEKLY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        out["real_data_audit"] = {"status": "skipped_dry_run", "note": "dry-run（未执行真实数据覆盖审计）",
+                                  "warnings": [], "warning_codes": []}
         return out
     d = _norm_daily(cfg, daily, offline)
     ts = _resolve_date(d, date)
@@ -637,6 +668,8 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
     def _alert(level: str, category: str, msg: str) -> None:
         rec = AL.add_alert(cfg, level, category, msg, date=ds)
         new_alerts.append(rec)
+
+    out["real_data_audit"] = _run_real_audit(cfg, end=ds, daily=d)
 
     reg = _get_registry(cfg)
     L = Ledger(cfg)
@@ -753,6 +786,13 @@ def weekly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fals
                     Path(out["report_path"]).write_text(txt.rstrip() + "\n" + "\n".join(sec), encoding="utf-8")
             except Exception:  # noqa: BLE001
                 pass
+        try:
+            txt = Path(out["report_path"]).read_text(encoding="utf-8")
+            if "## 真实数据覆盖审计" not in txt:
+                sec = _real_audit_md(out.get("real_data_audit")).rstrip()
+                Path(out["report_path"]).write_text(txt.rstrip() + "\n\n" + sec + "\n", encoding="utf-8")
+        except Exception:  # noqa: BLE001 审计片段追加失败不影响周报
+            pass
         out["stages"]["weekly_report"] = {"ok": True, "note": out["report_path"]}
     except Exception as e:  # noqa: BLE001
         out["stages"]["weekly_report"] = {"ok": False, "note": f"周报失败：{e}"}
@@ -816,10 +856,12 @@ def monthly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fal
                 daily: pd.DataFrame | None = None, write_report: bool = True, run_model_check: bool = True) -> dict:
     """每月：触发 T-21 月度挖掘与评审 → 模型滚动重训校验 → 月报。"""
     out: dict = {"date": None, "dry_run": bool(dry_run), "stages": {}, "research_weekly": {}, "research_monthly": {},
-                 "model_check": {}, "report_path": None, "alerts": [], "ok": True}
+                 "model_check": {}, "report_path": None, "alerts": [], "ok": True, "real_data_audit": {}}
     if dry_run:
         out["stages"] = {st: {"ok": True, "note": "dry-run（未执行）"} for st in STAGES_MONTHLY}
         out["date"] = pd.Timestamp(date).strftime("%Y-%m-%d") if date is not None else None
+        out["real_data_audit"] = {"status": "skipped_dry_run", "note": "dry-run（未执行真实数据覆盖审计）",
+                                  "warnings": [], "warning_codes": []}
         return out
     d = _norm_daily(cfg, daily, offline)
     ts = _resolve_date(d, date)
@@ -831,6 +873,8 @@ def monthly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fal
     def _alert(level: str, category: str, msg: str) -> None:
         rec = AL.add_alert(cfg, level, category, msg, date=ds)
         new_alerts.append(rec)
+
+    out["real_data_audit"] = _run_real_audit(cfg, end=ds, daily=d)
 
     # 1) 触发 T-21 月度挖掘与评审（先跑一轮周度挖掘，再做月度晋级评审）
     try:
@@ -873,6 +917,13 @@ def monthly_run(cfg: dict, date=None, offline: bool = False, dry_run: bool = Fal
         rp = rdir / f"monthly_{ds}.md"
         mr = RC.build_monthly_report(cfg, ledger=L, daily=d, month_end=ds, out_path=rp, offline=offline)
         out["report_path"] = mr.get("path") or str(rp)
+        try:
+            txt = Path(out["report_path"]).read_text(encoding="utf-8")
+            if "## 真实数据覆盖审计" not in txt:
+                sec = _real_audit_md(out.get("real_data_audit")).rstrip()
+                Path(out["report_path"]).write_text(txt.rstrip() + "\n\n" + sec + "\n", encoding="utf-8")
+        except Exception:  # noqa: BLE001 审计片段追加失败不影响月报
+            pass
         out["stages"]["monthly_report"] = {"ok": True, "note": out["report_path"]}
     except Exception as e:  # noqa: BLE001
         out["stages"]["monthly_report"] = {"ok": False, "note": f"月报失败：{e}"}
